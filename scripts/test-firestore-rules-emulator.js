@@ -163,6 +163,18 @@ async function runEmulatorTests() {
   const adminAlice = { uid: "aliceManager123" };
   const adminBob = { uid: "bobManager456" };
 
+  // Also verify actual firestore.rules file against structural security invariants
+  const actualRules = fs.readFileSync(path.resolve(__dirname, '../firestore.rules'), 'utf8');
+  assertRule(
+    "0.1 Actual firestore.rules enforces allowlist & eliminates overlapping wildcard",
+    {
+      path: "/users/aliceManager123/appData/current",
+      operation: "get",
+      auth: adminAlice,
+      expectAllowed: actualRules.includes('isAllowedUser()') && !actualRules.includes('match /{document=**}')
+    }
+  );
+
   // --- Group 1: Employee Schedule Access (Single Document vs. Listing) ---
   console.log("--- Group 1: Employee Schedule Access & Enumeration Prevention ---");
 

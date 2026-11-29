@@ -2,42 +2,133 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     // -------------------------------------------------------------
-    // User-scoped Workspaces
+    // Authorization Helpers
+    // -------------------------------------------------------------
+    function hasVerifiedEmail() {
+      return request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email_verified == true;
+    }
+
+    function normalizedEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isBootstrapAdmin() {
+      return hasVerifiedEmail()
+        && normalizedEmail() in ['galp3er@gmail.com'];
+    }
+
+    function isLegacyApprovedUser() {
+      return hasVerifiedEmail()
+        && normalizedEmail() in ['arad01245@gmail.com'];
+    }
+
+    function isApprovedInAllowlist(emailLower) {
+      return exists(/databases/$(database)/documents/allowedUsers/$(emailLower))
+        && get(/databases/$(database)/documents/allowedUsers/$(emailLower)).data.approved == true;
+    }
+
+    function isApprovedInAccessRequests(emailLower) {
+      return exists(/databases/$(database)/documents/accessRequests/$(emailLower))
+        && get(/databases/$(database)/documents/accessRequests/$(emailLower)).data.status == 'approved';
+    }
+
+    function isExplicitlyRevoked(emailLower) {
+      return (exists(/databases/$(database)/documents/allowedUsers/$(emailLower))
+              && get(/databases/$(database)/documents/allowedUsers/$(emailLower)).data.approved != true)
+        || (exists(/databases/$(database)/documents/accessRequests/$(emailLower))
+            && get(/databases/$(database)/documents/accessRequests/$(emailLower)).data.status in ['rejected', 'revoked']);
+    }
+
+    function isAllowedUser() {
+      return isBootstrapAdmin()
+        || (hasVerifiedEmail()
+            && !isExplicitlyRevoked(normalizedEmail())
+            && (isLegacyApprovedUser()
+                || isApprovedInAllowlist(normalizedEmail())
+                || isApprovedInAccessRequests(normalizedEmail())));
+    }
+
+    // -------------------------------------------------------------
+    // Allowlist & Access Requests (Managed via Firebase Console)
+    // -------------------------------------------------------------
+    match /allowedUsers/{emailLower} {
+      allow get: if isBootstrapAdmin()
+        || (hasVerifiedEmail() && normalizedEmail() == emailLower);
+      allow list: if isBootstrapAdmin();
+      allow write: if isBootstrapAdmin();
+    }
+
+    match /accessRequests/{emailLower} {
+      allow get: if isBootstrapAdmin()
+        || (hasVerifiedEmail() && normalizedEmail() == emailLower);
+      allow list: if isBootstrapAdmin();
+
+      // Any verified Google user may submit a single pending access request for their own email.
+      // Duplicate requests are blocked by deterministic doc ID + create-only rule.
+      // Auto-approval is impossible: status must be 'pending' and updates/deletes are admin-only.
+      allow create: if isBootstrapAdmin()
+        || (hasVerifiedEmail()
+        && normalizedEmail() == emailLower
+        && request.resource.data.keys().hasOnly([
+          'uid',
+          'email',
+          'emailLower',
+          'displayName',
+          'status',
+          'requestedAt'
+        ])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.email is string
+        && request.resource.data.email.lower() == emailLower
+        && request.resource.data.emailLower == emailLower
+        && request.resource.data.displayName is string
+        && request.resource.data.status == 'pending');
+
+      allow update, delete: if isBootstrapAdmin();
+    }
+
+    // -------------------------------------------------------------
+    // User-scoped Workspaces (Explicit subcollections; no overlapping wildcard)
     // -------------------------------------------------------------
     match /users/{userId} {
       // 1. Published Employee Schedules:
       // - 'get' is permitted ONLY for a specific document with the shared cryptographic ID.
       // - 'list' is strictly FORBIDDEN to prevent collection enumeration / scraping.
-      // - 'write' is restricted strictly to the authenticated manager owning the workspace.
+      // - 'write' is restricted strictly to the authorized manager owning the workspace.
       match /employeeSchedules/{scheduleId} {
         allow get: if true;
         allow list: if false;
-        allow write: if request.auth != null && request.auth.uid == userId;
+        allow create, update: if isAllowedUser()
+          && request.auth.uid == userId
+          && request.resource.data.ownerUid == userId;
+        allow delete: if isAllowedUser() && request.auth.uid == userId;
       }
 
-      // 2. Manager private workspaces (appData, officialSchedules, and any other subcollections):
-      // Only the authenticated manager can read, list, or write.
+      // 2. Manager private workspaces (appData and officialSchedules):
+      // Only the authorized, authenticated manager owning the workspace can read or write.
       match /appData/{document=**} {
-        allow read, write: if request.auth != null && request.auth.uid == userId;
+        allow read, write: if isAllowedUser() && request.auth.uid == userId;
       }
 
       match /officialSchedules/{document=**} {
-        allow read, write: if request.auth != null && request.auth.uid == userId;
-      }
-
-      // Catch-all for any other user-scoped documents:
-      match /{document=**} {
-        allow read, write: if request.auth != null && request.auth.uid == userId;
+        allow read, write: if isAllowedUser() && request.auth.uid == userId;
       }
     }
 
     // -------------------------------------------------------------
-    // Legacy Un-scoped Collection (Backward compatibility for older links)
+    // Legacy Un-scoped Collection (Read-only backward compatibility for older links)
     // -------------------------------------------------------------
     match /employeeSchedules/{scheduleId} {
       allow get: if true;
       allow list: if false;
-      allow write: if request.auth != null;
+      allow write: if false;
+    }
+
+    // Historical retired collection (preserved default-deny matching prior production rules)
+    match /publicSchedules/{scheduleId} {
+      allow read, write: if false;
     }
   }
 }
