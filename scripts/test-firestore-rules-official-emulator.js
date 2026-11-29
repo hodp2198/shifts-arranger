@@ -8,12 +8,16 @@
  * 2. Collection listing (list) on employeeSchedules: STRICTLY DENIED (even for owning manager).
  * 3. Manager workspace data (appData, officialSchedules): STRICTLY DENIED for unauthenticated, unauthorized, and foreign users.
  * 4. Manager write operations: ALLOWED only for authorized, authenticated workspace owners.
- * 5. Legacy root collection: Single document get ALLOWED, collection list and client writes DENIED.
- * 6. Access requests & allowlist: Unauthorized verified users can create a single pending request for themselves only;
- *    duplicate/self-approved requests, updates, deletes, and cross-user reads are DENIED.
+ * 5. Legacy root collection & retired publicSchedules: read-only get on employeeSchedules, client writes & publicSchedules denied.
+ * 6. Access requests under req_<sha256>:
+ *    - Verified Google users can create a single pending request with notificationSent=false.
+ *    - Rejected requests can be reopened from rejected -> pending with reopenCount+1 and notificationSent=false.
+ *    - Revoked, pending, and approved requests cannot be altered by non-admins.
+ *    - Preserved legacy user arad01245@gmail.com retains own workspace access without admin privileges.
  */
 
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const assert = require('assert');
@@ -22,6 +26,10 @@ const EMULATOR_PORT = 8088;
 const PROJECT_ID = 'shift-arranger';
 const EMULATOR_JAR = 'C:\\Users\\hodp2\\.cache\\firebase\\emulators\\cloud-firestore-emulator-v1.19.8.jar';
 const RULES_PATH = path.resolve(__dirname, '../firestore.rules');
+
+function reqIdForEmail(email) {
+  return 'req_' + crypto.createHash('sha256').update(email.trim().toLowerCase()).digest('hex');
+}
 
 function findJava() {
   const jreDir = 'C:\\Users\\hodp2\\.jre';
@@ -120,21 +128,25 @@ async function runEmulatorTests() {
     const aliceEmail = 'alice.manager@example.com';
     const bobUid = 'bobManager456';
     const bobEmail = 'bob.manager@example.com';
+    const bobReqId = reqIdForEmail(bobEmail);
     const unauthUserUid = 'unauthUser789';
     const unauthUserEmail = 'pending.user@example.com';
+    const unauthReqId = reqIdForEmail(unauthUserEmail);
+    const hodUid = 'hodTestUid123';
+    const hodEmail = 'hodp21@gmail.com';
+    const hodReqId = reqIdForEmail(hodEmail);
     const unverifiedUid = 'unverifiedUser000';
     const unverifiedEmail = 'unverified@example.com';
 
     const aliceToken = createEmulatorToken(aliceUid, aliceEmail, true);
     const bobToken = createEmulatorToken(bobUid, bobEmail, true);
     const unauthUserToken = createEmulatorToken(unauthUserUid, unauthUserEmail, true);
+    const hodToken = createEmulatorToken(hodUid, hodEmail, true);
     const unverifiedToken = createEmulatorToken(unverifiedUid, unverifiedEmail, false);
 
     console.log("Setting up allowlist and test documents...");
 
-    // Seed allowlist via bootstrap admin:
-    // - Alice via allowedUsers/{emailLower}
-    // - Bob via accessRequests/{emailLower} with status='approved'
+    // Seed Alice via allowedUsers and Bob via req_<sha256> accessRequests
     const allowAliceRes = await fetch(`${baseUrl}/allowedUsers/${aliceEmail}`, {
       method: 'PATCH',
       headers: { 'Authorization': adminToken, 'Content-Type': 'application/json' },
@@ -145,9 +157,9 @@ async function runEmulatorTests() {
         }
       })
     });
-    assert.strictEqual(allowAliceRes.status, 200, `Setup Alice allowlist failed: ${allowAliceRes.status}`);
+    assert.strictEqual(allowAliceRes.status, 200);
 
-    const approveBobRes = await fetch(`${baseUrl}/accessRequests/${bobEmail}`, {
+    const approveBobRes = await fetch(`${baseUrl}/accessRequests/${bobReqId}`, {
       method: 'PATCH',
       headers: { 'Authorization': adminToken, 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -155,12 +167,31 @@ async function runEmulatorTests() {
           uid: { stringValue: bobUid },
           email: { stringValue: bobEmail },
           emailLower: { stringValue: bobEmail },
-          displayName: { stringValue: 'Bob Manager' },
+          name: { stringValue: 'Bob Manager' },
           status: { stringValue: 'approved' }
         }
       })
     });
-    assert.strictEqual(approveBobRes.status, 200, `Setup Bob approval failed: ${approveBobRes.status}`);
+    assert.strictEqual(approveBobRes.status, 200);
+
+    // Seed historical rejected doc for hodp21@gmail.com matching production schema
+    const seedHodRes = await fetch(`${baseUrl}/accessRequests/${hodReqId}`, {
+      method: 'PATCH',
+      headers: { 'Authorization': adminToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fields: {
+          email: { stringValue: hodEmail },
+          name: { stringValue: 'הוד פאר' },
+          status: { stringValue: 'rejected' },
+          reopenCount: { integerValue: '2' },
+          notificationSent: { booleanValue: true },
+          createdAt: { timestampValue: '2026-08-30T10:44:58.704Z' },
+          processedAt: { timestampValue: '2026-08-30T10:46:13.724Z' },
+          processedBy: { stringValue: 'galp3er@gmail.com' }
+        }
+      })
+    });
+    assert.strictEqual(seedHodRes.status, 200);
 
     // 1. Create published employee schedule under Alice
     const createPubRes = await fetch(`${baseUrl}/users/${aliceUid}/employeeSchedules/schedDocABC`, {
@@ -174,43 +205,35 @@ async function runEmulatorTests() {
         }
       })
     });
-    assert.strictEqual(createPubRes.status, 200, `Setup Alice published schedule failed: ${createPubRes.status}`);
+    assert.strictEqual(createPubRes.status, 200);
 
     // 2. Create private manager appData under Alice and Bob
     await fetch(`${baseUrl}/users/${aliceUid}/appData/current`, {
       method: 'PATCH',
       headers: { 'Authorization': aliceToken, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fields: { draftSchedule: { stringValue: 'private manager data' } }
-      })
+      body: JSON.stringify({ fields: { draftSchedule: { stringValue: 'private manager data' } } })
     });
 
     await fetch(`${baseUrl}/users/${bobUid}/appData/current`, {
       method: 'PATCH',
       headers: { 'Authorization': bobToken, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fields: { draftSchedule: { stringValue: 'bob private data' } }
-      })
+      body: JSON.stringify({ fields: { draftSchedule: { stringValue: 'bob private data' } } })
     });
 
     // 3. Create private official schedule under Alice
     await fetch(`${baseUrl}/users/${aliceUid}/officialSchedules/period_2026_03`, {
       method: 'PATCH',
       headers: { 'Authorization': aliceToken, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fields: { officialRecord: { stringValue: 'private fairness data' } }
-      })
+      body: JSON.stringify({ fields: { officialRecord: { stringValue: 'private fairness data' } } })
     });
 
-    // 4. Create legacy root employee schedule using emulator owner bypass
+    // 4. Create legacy root employee schedule
     const legacySeedRes = await fetch(`${baseUrl}/employeeSchedules/legacyDocXYZ`, {
       method: 'PATCH',
       headers: { 'Authorization': 'Bearer owner', 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        fields: { payload: { stringValue: '{"v":2,"legacy":true}' } }
-      })
+      body: JSON.stringify({ fields: { payload: { stringValue: '{"v":2,"legacy":true}' } } })
     });
-    assert.strictEqual(legacySeedRes.status, 200, `Setup legacy schedule failed: ${legacySeedRes.status}`);
+    assert.strictEqual(legacySeedRes.status, 200);
 
     console.log("Setup complete. Running live security tests against emulator...\n");
 
@@ -221,9 +244,9 @@ async function runEmulatorTests() {
 
     await test("1.1 Unauthenticated employee can GET specific published schedule by document ID", async () => {
       const res = await fetch(`${baseUrl}/users/${aliceUid}/employeeSchedules/schedDocABC`);
-      assert.strictEqual(res.status, 200, `Expected 200 OK, got ${res.status}`);
+      assert.strictEqual(res.status, 200);
       const data = await res.json();
-      assert(data.fields?.payload?.stringValue, "Must return payload field");
+      assert(data.fields?.payload?.stringValue);
     });
 
     await test("1.2 Unauthenticated employee CANNOT LIST employeeSchedules collection", async () => {
@@ -275,7 +298,7 @@ async function runEmulatorTests() {
           }
         })
       });
-      assert.strictEqual(createRes.status, 200, `Expected 200 for create, got ${createRes.status}`);
+      assert.strictEqual(createRes.status, 200);
 
       const updateRes = await fetch(`${baseUrl}/users/${aliceUid}/employeeSchedules/schedOwnedNew`, {
         method: 'PATCH',
@@ -288,13 +311,13 @@ async function runEmulatorTests() {
           }
         })
       });
-      assert.strictEqual(updateRes.status, 200, `Expected 200 for update, got ${updateRes.status}`);
+      assert.strictEqual(updateRes.status, 200);
 
       const deleteRes = await fetch(`${baseUrl}/users/${aliceUid}/employeeSchedules/schedOwnedNew`, {
         method: 'DELETE',
         headers: { 'Authorization': aliceToken }
       });
-      assert.strictEqual(deleteRes.status, 200, `Expected 200 for delete, got ${deleteRes.status}`);
+      assert.strictEqual(deleteRes.status, 200);
     });
 
     // =========================================================
@@ -321,7 +344,7 @@ async function runEmulatorTests() {
       assert.strictEqual(res.status, 200);
     });
 
-    await test("2.4 Approved manager (accessRequests status='approved') CAN read their own private appData", async () => {
+    await test("2.4 Approved manager (req_<sha256> accessRequests status='approved') CAN read their own private appData", async () => {
       const res = await fetch(`${baseUrl}/users/${bobUid}/appData/current`, {
         headers: { 'Authorization': bobToken }
       });
@@ -334,12 +357,12 @@ async function runEmulatorTests() {
         headers: { 'Authorization': unauthUserToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({ fields: { hack: { stringValue: "nope" } } })
       });
-      assert.strictEqual(writeRes.status, 403, `Expected 403 for unauthorized write, got ${writeRes.status}`);
+      assert.strictEqual(writeRes.status, 403);
 
       const readRes = await fetch(`${baseUrl}/users/${unauthUserUid}/appData/current`, {
         headers: { 'Authorization': unauthUserToken }
       });
-      assert.strictEqual(readRes.status, 403, `Expected 403 for unauthorized read, got ${readRes.status}`);
+      assert.strictEqual(readRes.status, 403);
     });
 
     await test("2.6 Unauthorized Google user CANNOT write officialSchedules or employeeSchedules", async () => {
@@ -379,7 +402,7 @@ async function runEmulatorTests() {
       const res = await fetch(`${baseUrl}/employeeSchedules/legacyDocXYZ`);
       assert.strictEqual(res.status, 200);
       const data = await res.json();
-      assert(data.fields?.payload?.stringValue, "Must return payload field");
+      assert(data.fields?.payload?.stringValue);
     });
 
     await test("3.2 Unauthenticated user CANNOT LIST legacy root employeeSchedules collection", async () => {
@@ -387,7 +410,7 @@ async function runEmulatorTests() {
       assert.strictEqual(res.status, 403);
     });
 
-    await test("3.3 Client writes to legacy root employeeSchedules are DENIED (even for authenticated/approved users)", async () => {
+    await test("3.3 Client writes to legacy root employeeSchedules are DENIED", async () => {
       const unauthWrite = await fetch(`${baseUrl}/employeeSchedules/newLegacyAttempt`, {
         method: 'PATCH',
         headers: { 'Authorization': unauthUserToken, 'Content-Type': 'application/json' },
@@ -404,95 +427,192 @@ async function runEmulatorTests() {
     });
 
     // =========================================================
-    // Group 4: Access Requests & Allowlist Rules
+    // Group 4: Access Requests (req_<sha256>), Reopen & Revocation
     // =========================================================
-    console.log("\n--- Group 4: Access Request & Allowlist Security ---");
+    console.log("\n--- Group 4: Access Request, Reopen & Allowlist Security ---");
+
+    // Use Firestore documents:commit with serverTransform so request.time == createdAt/requestedAt/reopenedAt is verified!
+    const commitUrl = `${baseUrl}:commit`;
 
     await test("4.1 Unauthorized verified user CANNOT create request with status='approved' (no auto-approve)", async () => {
-      const res = await fetch(`${baseUrl}/accessRequests/${unauthUserEmail}`, {
-        method: 'PATCH',
+      const res = await fetch(commitUrl, {
+        method: 'POST',
         headers: { 'Authorization': unauthUserToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fields: {
-            uid: { stringValue: unauthUserUid },
-            email: { stringValue: unauthUserEmail },
-            emailLower: { stringValue: unauthUserEmail },
-            displayName: { stringValue: 'Pending User' },
-            status: { stringValue: 'approved' },
-            requestedAt: { stringValue: '2026-11-29T09:00:00Z' }
-          }
+          writes: [{
+            update: {
+              name: `projects/${PROJECT_ID}/databases/(default)/documents/accessRequests/${unauthReqId}`,
+              fields: {
+                uid: { stringValue: unauthUserUid },
+                name: { stringValue: 'Pending User' },
+                displayName: { stringValue: 'Pending User' },
+                email: { stringValue: unauthUserEmail },
+                emailLower: { stringValue: unauthUserEmail },
+                status: { stringValue: 'approved' },
+                notificationSent: { booleanValue: false },
+                reopenCount: { integerValue: '0' }
+              }
+            },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'requestedAt', setToServerValue: 'REQUEST_TIME' }
+            ],
+            currentDocument: { exists: false }
+          }]
         })
       });
       assert.strictEqual(res.status, 403);
     });
 
-    await test("4.2 Unauthorized verified user CAN create a single pending access request for their own email", async () => {
-      const res = await fetch(`${baseUrl}/accessRequests/${unauthUserEmail}?currentDocument.exists=false`, {
-        method: 'PATCH',
+    await test("4.2 Unauthorized verified user CAN create a single pending request under req_<sha256> with notificationSent=false", async () => {
+      const res = await fetch(commitUrl, {
+        method: 'POST',
         headers: { 'Authorization': unauthUserToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fields: {
-            uid: { stringValue: unauthUserUid },
-            email: { stringValue: unauthUserEmail },
-            emailLower: { stringValue: unauthUserEmail },
-            displayName: { stringValue: 'Pending User' },
-            status: { stringValue: 'pending' },
-            requestedAt: { stringValue: '2026-11-29T09:00:00Z' }
-          }
+          writes: [{
+            update: {
+              name: `projects/${PROJECT_ID}/databases/(default)/documents/accessRequests/${unauthReqId}`,
+              fields: {
+                uid: { stringValue: unauthUserUid },
+                name: { stringValue: 'Pending User' },
+                displayName: { stringValue: 'Pending User' },
+                email: { stringValue: unauthUserEmail },
+                emailLower: { stringValue: unauthUserEmail },
+                status: { stringValue: 'pending' },
+                notificationSent: { booleanValue: false },
+                reopenCount: { integerValue: '0' }
+              }
+            },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'requestedAt', setToServerValue: 'REQUEST_TIME' }
+            ],
+            currentDocument: { exists: false }
+          }]
         })
       });
       assert.strictEqual(res.status, 200, `Expected 200 OK, got ${res.status}`);
     });
 
-    await test("4.3 Duplicate / update / delete of existing access request by requester is DENIED", async () => {
-      const updateRes = await fetch(`${baseUrl}/accessRequests/${unauthUserEmail}`, {
-        method: 'PATCH',
+    await test("4.3 Duplicate update/delete on pending request by requester is DENIED", async () => {
+      const updateRes = await fetch(commitUrl, {
+        method: 'POST',
         headers: { 'Authorization': unauthUserToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fields: {
-            uid: { stringValue: unauthUserUid },
-            email: { stringValue: unauthUserEmail },
-            emailLower: { stringValue: unauthUserEmail },
-            displayName: { stringValue: 'Pending User' },
-            status: { stringValue: 'pending' },
-            requestedAt: { stringValue: '2026-11-29T09:05:00Z' }
-          }
+          writes: [{
+            update: {
+              name: `projects/${PROJECT_ID}/databases/(default)/documents/accessRequests/${unauthReqId}`,
+              fields: {
+                uid: { stringValue: unauthUserUid },
+                name: { stringValue: 'Pending User' },
+                displayName: { stringValue: 'Pending User' },
+                email: { stringValue: unauthUserEmail },
+                emailLower: { stringValue: unauthUserEmail },
+                status: { stringValue: 'pending' },
+                notificationSent: { booleanValue: false },
+                reopenCount: { integerValue: '1' }
+              }
+            },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'requestedAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'reopenedAt', setToServerValue: 'REQUEST_TIME' }
+            ],
+            currentDocument: { exists: true }
+          }]
         })
       });
       assert.strictEqual(updateRes.status, 403);
 
-      const delRes = await fetch(`${baseUrl}/accessRequests/${unauthUserEmail}`, {
+      const delRes = await fetch(`${baseUrl}/accessRequests/${unauthReqId}`, {
         method: 'DELETE',
         headers: { 'Authorization': unauthUserToken }
       });
       assert.strictEqual(delRes.status, 403);
     });
 
-    await test("4.4 Unverified email user CANNOT submit access request", async () => {
-      const res = await fetch(`${baseUrl}/accessRequests/${unverifiedEmail}`, {
-        method: 'PATCH',
+    await test("4.4 Historical rejected request (hodp21@gmail.com) CAN be reopened to pending with reopenCount+1 and never auto-approved", async () => {
+      // Confirm rejected hodp21 cannot access workspace
+      const wsBefore = await fetch(`${baseUrl}/users/${hodUid}/appData/current`, {
+        headers: { 'Authorization': hodToken }
+      });
+      assert.strictEqual(wsBefore.status, 403);
+
+      // Reopen rejected -> pending
+      const reopenRes = await fetch(commitUrl, {
+        method: 'POST',
+        headers: { 'Authorization': hodToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          writes: [{
+            update: {
+              name: `projects/${PROJECT_ID}/databases/(default)/documents/accessRequests/${hodReqId}`,
+              fields: {
+                uid: { stringValue: hodUid },
+                name: { stringValue: 'הוד פאר' },
+                displayName: { stringValue: 'Hod Peer' },
+                email: { stringValue: hodEmail },
+                emailLower: { stringValue: hodEmail },
+                status: { stringValue: 'pending' },
+                notificationSent: { booleanValue: false },
+                reopenCount: { integerValue: '3' },
+                createdAt: { timestampValue: '2026-08-30T10:44:58.704Z' }
+              }
+            },
+            updateTransforms: [
+              { fieldPath: 'requestedAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'reopenedAt', setToServerValue: 'REQUEST_TIME' }
+            ],
+            currentDocument: { exists: true }
+          }]
+        })
+      });
+      assert.strictEqual(reopenRes.status, 200, `Expected 200 for rejected->pending reopen, got ${reopenRes.status}`);
+
+      // Still pending -> MUST NOT access workspace
+      const wsPending = await fetch(`${baseUrl}/users/${hodUid}/appData/current`, {
+        headers: { 'Authorization': hodToken }
+      });
+      assert.strictEqual(wsPending.status, 403);
+    });
+
+    await test("4.5 Unverified email user CANNOT submit access request", async () => {
+      const unvReqId = reqIdForEmail(unverifiedEmail);
+      const res = await fetch(commitUrl, {
+        method: 'POST',
         headers: { 'Authorization': unverifiedToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          fields: {
-            uid: { stringValue: unverifiedUid },
-            email: { stringValue: unverifiedEmail },
-            emailLower: { stringValue: unverifiedEmail },
-            displayName: { stringValue: 'Unverified' },
-            status: { stringValue: 'pending' },
-            requestedAt: { stringValue: '2026-11-29T09:00:00Z' }
-          }
+          writes: [{
+            update: {
+              name: `projects/${PROJECT_ID}/databases/(default)/documents/accessRequests/${unvReqId}`,
+              fields: {
+                uid: { stringValue: unverifiedUid },
+                name: { stringValue: 'Unverified' },
+                displayName: { stringValue: 'Unverified' },
+                email: { stringValue: unverifiedEmail },
+                emailLower: { stringValue: unverifiedEmail },
+                status: { stringValue: 'pending' },
+                notificationSent: { booleanValue: false },
+                reopenCount: { integerValue: '0' }
+              }
+            },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'requestedAt', setToServerValue: 'REQUEST_TIME' }
+            ],
+            currentDocument: { exists: false }
+          }]
         })
       });
       assert.strictEqual(res.status, 403);
     });
 
-    await test("4.5 Non-admin CANNOT list accessRequests, read other users' requests, or write allowedUsers", async () => {
+    await test("4.6 Non-admin CANNOT list accessRequests, read other users' requests, or write allowedUsers", async () => {
       const listReq = await fetch(`${baseUrl}/accessRequests`, {
         headers: { 'Authorization': unauthUserToken }
       });
       assert.strictEqual(listReq.status, 403);
 
-      const readOtherReq = await fetch(`${baseUrl}/accessRequests/${bobEmail}`, {
+      const readOtherReq = await fetch(`${baseUrl}/accessRequests/${bobReqId}`, {
         headers: { 'Authorization': unauthUserToken }
       });
       assert.strictEqual(readOtherReq.status, 403);
@@ -505,33 +625,29 @@ async function runEmulatorTests() {
       assert.strictEqual(selfAllow.status, 403);
     });
 
-    await test("4.6 Bootstrap admin CAN approve pending request in Firestore, granting workspace access afterward", async () => {
-      const approveRes = await fetch(`${baseUrl}/accessRequests/${unauthUserEmail}?updateMask.fieldPaths=status`, {
+    await test("4.7 Bootstrap admin CAN approve pending req_<sha256> request, granting workspace access afterward", async () => {
+      const approveRes = await fetch(`${baseUrl}/accessRequests/${unauthReqId}?updateMask.fieldPaths=status`, {
         method: 'PATCH',
         headers: { 'Authorization': adminToken, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fields: { status: { stringValue: 'approved' } }
-        })
+        body: JSON.stringify({ fields: { status: { stringValue: 'approved' } } })
       });
-      assert.strictEqual(approveRes.status, 200, `Expected 200 for admin approval, got ${approveRes.status}`);
+      assert.strictEqual(approveRes.status, 200);
 
       const wsRes = await fetch(`${baseUrl}/users/${unauthUserUid}/appData/current`, {
         method: 'PATCH',
         headers: { 'Authorization': unauthUserToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({ fields: { initialized: { booleanValue: true } } })
       });
-      assert.strictEqual(wsRes.status, 200, `Expected 200 after admin approval, got ${wsRes.status}`);
+      assert.strictEqual(wsRes.status, 200);
     });
 
-    await test("4.7 Access revocation in EITHER allowedUsers OR accessRequests immediately blocks workspace access", async () => {
-      // Seed allowedUsers=true while accessRequests is 'approved'
+    await test("4.8 Access revocation in EITHER allowedUsers OR accessRequests immediately blocks workspace access and self-reopen", async () => {
       await fetch(`${baseUrl}/allowedUsers/${unauthUserEmail}`, {
         method: 'PATCH',
         headers: { 'Authorization': adminToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({ fields: { approved: { booleanValue: true } } })
       });
 
-      // Revoke in allowedUsers -> must deny even though accessRequests.status == 'approved'
       await fetch(`${baseUrl}/allowedUsers/${unauthUserEmail}`, {
         method: 'PATCH',
         headers: { 'Authorization': adminToken, 'Content-Type': 'application/json' },
@@ -540,15 +656,14 @@ async function runEmulatorTests() {
       const deniedByAllowlist = await fetch(`${baseUrl}/users/${unauthUserUid}/appData/current`, {
         headers: { 'Authorization': unauthUserToken }
       });
-      assert.strictEqual(deniedByAllowlist.status, 403, 'Revoking allowedUsers.approved=false must block access');
+      assert.strictEqual(deniedByAllowlist.status, 403);
 
-      // Restore allowedUsers=true, then revoke in accessRequests -> must deny even though allowedUsers.approved == true
       await fetch(`${baseUrl}/allowedUsers/${unauthUserEmail}`, {
         method: 'PATCH',
         headers: { 'Authorization': adminToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({ fields: { approved: { booleanValue: true } } })
       });
-      await fetch(`${baseUrl}/accessRequests/${unauthUserEmail}?updateMask.fieldPaths=status`, {
+      await fetch(`${baseUrl}/accessRequests/${unauthReqId}?updateMask.fieldPaths=status`, {
         method: 'PATCH',
         headers: { 'Authorization': adminToken, 'Content-Type': 'application/json' },
         body: JSON.stringify({ fields: { status: { stringValue: 'revoked' } } })
@@ -556,10 +671,40 @@ async function runEmulatorTests() {
       const deniedByRequest = await fetch(`${baseUrl}/users/${unauthUserUid}/appData/current`, {
         headers: { 'Authorization': unauthUserToken }
       });
-      assert.strictEqual(deniedByRequest.status, 403, 'Revoking accessRequests.status=revoked must block access');
+      assert.strictEqual(deniedByRequest.status, 403);
+
+      // Revoked user CANNOT self-reopen
+      const reopenRevoked = await fetch(commitUrl, {
+        method: 'POST',
+        headers: { 'Authorization': unauthUserToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          writes: [{
+            update: {
+              name: `projects/${PROJECT_ID}/databases/(default)/documents/accessRequests/${unauthReqId}`,
+              fields: {
+                uid: { stringValue: unauthUserUid },
+                name: { stringValue: 'Pending User' },
+                displayName: { stringValue: 'Pending User' },
+                email: { stringValue: unauthUserEmail },
+                emailLower: { stringValue: unauthUserEmail },
+                status: { stringValue: 'pending' },
+                notificationSent: { booleanValue: false },
+                reopenCount: { integerValue: '1' }
+              }
+            },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'requestedAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'reopenedAt', setToServerValue: 'REQUEST_TIME' }
+            ],
+            currentDocument: { exists: true }
+          }]
+        })
+      });
+      assert.strictEqual(reopenRevoked.status, 403);
     });
 
-    await test("4.8 Preserved legacy account arad01245@gmail.com retains own workspace access without admin privileges, and publicSchedules stays denied", async () => {
+    await test("4.9 Preserved legacy account arad01245@gmail.com retains own workspace access without admin privileges, and publicSchedules stays denied", async () => {
       const aradUid = 'n3gkhyMMluWgfWnftAjwKlIodx83';
       const aradEmail = 'arad01245@gmail.com';
       const aradToken = createEmulatorToken(aradUid, aradEmail, true);
@@ -571,7 +716,6 @@ async function runEmulatorTests() {
       });
       assert.strictEqual(ownWrite.status, 200);
 
-      // Must NOT access Alice's workspace or admin collections
       const foreignRead = await fetch(`${baseUrl}/users/${aliceUid}/appData/current`, {
         headers: { 'Authorization': aradToken }
       });
@@ -582,7 +726,6 @@ async function runEmulatorTests() {
       });
       assert.strictEqual(listRequests.status, 403);
 
-      // Historical publicSchedules remains denied for unauthenticated and authenticated clients
       const pubSchedUnauth = await fetch(`${baseUrl}/publicSchedules/WEK8SQQy81`);
       assert.strictEqual(pubSchedUnauth.status, 403);
       const pubSchedAuth = await fetch(`${baseUrl}/publicSchedules/WEK8SQQy81`, {

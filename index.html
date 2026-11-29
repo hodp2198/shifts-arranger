@@ -25,7 +25,7 @@
 
       <div id="authError" class="auth-error"></div>
 
-      <button type="button" id="googleLoginBtn" class="btn-google-login">
+      <button type="button" id="googleLoginBtn" class="btn-google-login" disabled>
         <svg class="google-icon" id="googleLoginIcon" viewBox="0 0 24 24">
           <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
           <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
@@ -41,7 +41,7 @@
 
       <div id="authRequestAccessRow" class="auth-request-access">
         <span>אין לך הרשאה?</span>
-        <button type="button" id="requestAccessBtn" class="auth-request-link">הגש בקשת גישה</button>
+        <button type="button" id="requestAccessBtn" class="auth-request-link" disabled>הגש בקשת גישה</button>
       </div>
       <div id="authRequestStatus" class="auth-status-msg" role="status" aria-live="polite"></div>
 
@@ -4997,13 +4997,31 @@
         }
       }
 
+      let isAuthReady = false;
       function setAuthControlsDisabled(isSubmitting, isGoogleLogin = false) {
-        if (googleLoginBtn) googleLoginBtn.disabled = isSubmitting;
-        if (requestAccessBtn) requestAccessBtn.disabled = isSubmitting;
+        const disabled = isSubmitting || !isAuthReady;
+        if (googleLoginBtn) googleLoginBtn.disabled = disabled;
+        if (requestAccessBtn) requestAccessBtn.disabled = disabled;
         if (isGoogleLogin) {
           if (googleBtnText) googleBtnText.style.display = isSubmitting ? "none" : "inline";
           if (googleBtnSpinner) googleBtnSpinner.style.display = isSubmitting ? "inline-block" : "none";
         }
+      }
+      setAuthControlsDisabled(false, false);
+
+      if (window.authService?.preloadFirebaseAuth) {
+        window.authService.preloadFirebaseAuth()
+          .then(() => {
+            isAuthReady = true;
+            setAuthControlsDisabled(false, false);
+          })
+          .catch(err => {
+            console.error("Auth initialization failed:", err);
+            showError(err?.message || "שגיאה באתחול מערכת ההתחברות. אנא רענן את הדף.");
+          });
+      } else {
+        isAuthReady = true;
+        setAuthControlsDisabled(false, false);
       }
 
       async function handleAuthTransition(user) {
@@ -5133,7 +5151,7 @@
             const result = await window.authService.requestAccessWithGoogle();
             if (result.status === "rejected") {
               showError(result.message);
-            } else if (result.status === "submitted") {
+            } else if (result.status === "submitted" || result.status === "reopened" || result.status === "notification_retried") {
               showRequestStatus(result.message, "success");
             } else {
               showRequestStatus(result.message, "info");
@@ -5156,6 +5174,7 @@
       loginWithGoogle,
       logoutAdmin,
       requestAccessWithGoogle,
+      preloadFirebaseAuth,
       onAdminAuthStateChanged
     } from "./src/auth/adminAuthService.js";
     import {
@@ -5177,6 +5196,7 @@
       loginWithGoogle,
       logoutAdmin,
       requestAccessWithGoogle,
+      preloadFirebaseAuth,
       onAdminAuthStateChanged
     };
 
