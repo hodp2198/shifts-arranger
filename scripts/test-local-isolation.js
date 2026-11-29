@@ -48,21 +48,29 @@ async function runLocalIsolationTests() {
     }
   }
 
-  // Setup mock localStorage in Node environment
+  // Setup mock localStorage and sessionStorage in Node environment
   const store = {};
-  global.localStorage = {
-    getItem: (k) => store[k] || null,
-    setItem: (k, v) => { store[k] = String(v); },
-    removeItem: (k) => { delete store[k]; },
-    clear: () => { Object.keys(store).forEach(k => delete store[k]); }
-  };
+  const sessionStore = {};
+  function createStoreObj(backing) {
+    return {
+      get length() { return Object.keys(backing).length; },
+      key: (i) => Object.keys(backing)[i] ?? null,
+      getItem: (k) => backing[k] || null,
+      setItem: (k, v) => { backing[k] = String(v); },
+      removeItem: (k) => { delete backing[k]; },
+      clear: () => { Object.keys(backing).forEach(k => delete backing[k]); }
+    };
+  }
+  global.localStorage = createStoreObj(store);
+  global.sessionStorage = createStoreObj(sessionStore);
   global.window = {
     location: {
       hostname: "localhost",
       port: "5500"
     },
     __ISOLATED_DEV_MODE__: true,
-    localStorage: global.localStorage
+    localStorage: global.localStorage,
+    sessionStorage: global.sessionStorage
   };
 
   // -------------------------------------------------------------
@@ -243,8 +251,9 @@ async function runLocalIsolationTests() {
   // -------------------------------------------------------------
   // Test 6: Admin Authentication Local Dev Mock & Fail-Closed Isolation
   // -------------------------------------------------------------
-  await asyncTest("6. AdminAuthService: local authentication operates 100% offline with zero production auth access", async () => {
+  await asyncTest("6. AdminAuthService: local authentication operates 100% offline with session-based persistence", async () => {
     global.localStorage.clear();
+    global.sessionStorage.clear();
 
     // Verify getFirebaseAuth throws fail-closed error when emulator is unavailable
     let errorThrown = false;
@@ -256,11 +265,12 @@ async function runLocalIsolationTests() {
     }
     assert.strictEqual(errorThrown, true, "Must block production auth access from localhost");
 
-    // Login locally as mock user
+    // Login locally as mock user (stored in sessionStorage, not localStorage)
     const loggedUser = await adminAuth.loginWithGoogle();
     assert.strictEqual(loggedUser.uid, adminAuth.LOCAL_DEV_ADMIN_USER.uid);
     assert.strictEqual(loggedUser.email, adminAuth.LOCAL_DEV_ADMIN_USER.email);
-    assert.strictEqual(store["isolated_dev_auth_logged_in"], "true");
+    assert.strictEqual(sessionStore["isolated_dev_auth_logged_in"], "true");
+    assert.strictEqual(store["isolated_dev_auth_logged_in"], undefined);
 
     // Verify auth state changed listener receives user
     let observedUser = null;
@@ -275,7 +285,7 @@ async function runLocalIsolationTests() {
 
     // Logout
     await adminAuth.logoutAdmin();
-    assert.strictEqual(store["isolated_dev_auth_logged_in"], undefined);
+    assert.strictEqual(sessionStore["isolated_dev_auth_logged_in"], undefined);
     assert.strictEqual(observedUser, null, "Must observe null after logout");
 
     unsubscribe();

@@ -39,6 +39,12 @@
         <span id="googleBtnSpinner" class="auth-spinner dark" style="display: none;"></span>
       </button>
 
+      <div id="authRequestAccessRow" class="auth-request-access">
+        <span>אין לך הרשאה?</span>
+        <button type="button" id="requestAccessBtn" class="auth-request-link">הגש בקשת גישה</button>
+      </div>
+      <div id="authRequestStatus" class="auth-status-msg" role="status" aria-live="polite"></div>
+
       <div id="authDevNotice" style="margin-top:14px;font-size:12px;color:#92400e;background:#fef3c7;border:1px solid #f59e0b;border-radius:8px;padding:8px 12px;text-align:center;font-weight:600;" hidden>
         🔒 מצב פיתוח מבודד פעיל (ללא מגע בשרתי ייצור)
       </div>
@@ -305,6 +311,7 @@
 
     let currentAuthUid = null;
     let currentAuthUser = null;
+    let isWorkspaceHydrated = false;
 
     const state = {
       special: {},
@@ -3993,6 +4000,9 @@
       state.shuffleSeed = 0;
       state.weekDetectionWarnings = [];
       state.workerColorsRepaired = false;
+      state.officialSchedules = [];
+      state.isCurrentScheduleOfficial = false;
+      state.currentOfficialSchedule = null;
       state.calendar = { warning: "" };
 
       if (startDateEl) startDateEl.value = "";
@@ -4018,11 +4028,14 @@
 
     async function loadUserWorkspace(uid) {
       if (!window.userDataService) return;
+      isWorkspaceHydrated = false;
       let data = null;
+      let appDataLoadFailed = false;
       try {
         data = await window.userDataService.loadUserAppData(uid);
       } catch (err) {
-        console.warn("Could not load from Firestore, checking local storage fallback:", err);
+        appDataLoadFailed = true;
+        console.warn("Could not load from Firestore:", err);
       }
 
       // Load official schedules for fairness tracking
@@ -4035,6 +4048,15 @@
           console.warn("Could not load official schedules:", err);
         }
       }
+
+      if (appDataLoadFailed) {
+        if (autosaveStatusEl) {
+          autosaveStatusEl.textContent = "שגיאה בטעינת נתונים - השמירה הושבתה למניעת דריסה";
+        }
+        throw new Error("טעינת נתוני סביבת העבודה נכשלה. השמירה הושבתה כדי להגן על הנתונים הקיימים.");
+      }
+
+      isWorkspaceHydrated = true;
 
       // If user has no data in Firestore yet, migrate existing local data if present
       if (!data && window.stateStorage) {
@@ -4480,7 +4502,7 @@
     }
 
     function saveState(immediate = false) {
-      if (!currentAuthUid || !window.userDataService) {
+      if (!currentAuthUid || !window.userDataService || !isWorkspaceHydrated) {
         return;
       }
       const startDate = getBaseStartDate();
@@ -4920,6 +4942,8 @@
       const googleLoginBtn = getEl("googleLoginBtn");
       const googleBtnText = getEl("googleBtnText");
       const googleBtnSpinner = getEl("googleBtnSpinner");
+      const requestAccessBtn = getEl("requestAccessBtn");
+      const authRequestStatusEl = getEl("authRequestStatus");
       const authErrorEl = getEl("authError");
 
       function updateLoginButtonLabel() {
@@ -4943,6 +4967,7 @@
       window.updateLoginButtonLabel = updateLoginButtonLabel;
 
       function showError(msg) {
+        clearRequestStatus();
         if (authErrorEl) {
           authErrorEl.textContent = msg;
           authErrorEl.classList.add("show");
@@ -4956,14 +4981,36 @@
         }
       }
 
-      function setGoogleSubmitting(isSubmitting) {
+      function showRequestStatus(msg, variant = "info") {
+        clearError();
+        if (authRequestStatusEl) {
+          authRequestStatusEl.textContent = msg;
+          authRequestStatusEl.classList.remove("success", "info");
+          authRequestStatusEl.classList.add("show", variant);
+        }
+      }
+
+      function clearRequestStatus() {
+        if (authRequestStatusEl) {
+          authRequestStatusEl.textContent = "";
+          authRequestStatusEl.classList.remove("show", "success", "info");
+        }
+      }
+
+      function setAuthControlsDisabled(isSubmitting, isGoogleLogin = false) {
         if (googleLoginBtn) googleLoginBtn.disabled = isSubmitting;
-        if (googleBtnText) googleBtnText.style.display = isSubmitting ? "none" : "inline";
-        if (googleBtnSpinner) googleBtnSpinner.style.display = isSubmitting ? "inline-block" : "none";
+        if (requestAccessBtn) requestAccessBtn.disabled = isSubmitting;
+        if (isGoogleLogin) {
+          if (googleBtnText) googleBtnText.style.display = isSubmitting ? "none" : "inline";
+          if (googleBtnSpinner) googleBtnSpinner.style.display = isSubmitting ? "inline-block" : "none";
+        }
       }
 
       async function handleAuthTransition(user) {
         if (user) {
+          if (currentAuthUid === user.uid && document.body.classList.contains("authenticated")) {
+            return;
+          }
           currentAuthUser = user;
           currentAuthUid = user.uid;
 
@@ -5007,6 +5054,7 @@
           }
 
           clearError();
+          clearRequestStatus();
 
           const isLocal = typeof window.isLocalEnvironment === "function" ? window.isLocalEnvironment() : true;
           if (autosaveStatusEl) {
@@ -5030,6 +5078,7 @@
         } else {
           currentAuthUser = null;
           currentAuthUid = null;
+          isWorkspaceHydrated = false;
 
           document.body.classList.remove("authenticated");
           document.documentElement.classList.remove("authenticated");
@@ -5059,7 +5108,8 @@
         googleLoginBtn._hasLoginListener = true;
         googleLoginBtn.addEventListener("click", async () => {
           clearError();
-          setGoogleSubmitting(true);
+          clearRequestStatus();
+          setAuthControlsDisabled(true, true);
           try {
             const user = await window.authService.loginWithGoogle();
             if (user && !currentAuthUser) {
@@ -5068,7 +5118,30 @@
           } catch (err) {
             showError(err.message || "שגיאה בהתחברות למערכת.");
           } finally {
-            setGoogleSubmitting(false);
+            setAuthControlsDisabled(false, true);
+          }
+        });
+      }
+
+      if (requestAccessBtn && !requestAccessBtn._hasRequestListener) {
+        requestAccessBtn._hasRequestListener = true;
+        requestAccessBtn.addEventListener("click", async () => {
+          clearError();
+          clearRequestStatus();
+          setAuthControlsDisabled(true, false);
+          try {
+            const result = await window.authService.requestAccessWithGoogle();
+            if (result.status === "rejected") {
+              showError(result.message);
+            } else if (result.status === "submitted") {
+              showRequestStatus(result.message, "success");
+            } else {
+              showRequestStatus(result.message, "info");
+            }
+          } catch (err) {
+            showError(err.message || "שגיאה בשליחת בקשת הגישה.");
+          } finally {
+            setAuthControlsDisabled(false, false);
           }
         });
       }
@@ -5082,6 +5155,7 @@
     import {
       loginWithGoogle,
       logoutAdmin,
+      requestAccessWithGoogle,
       onAdminAuthStateChanged
     } from "./src/auth/adminAuthService.js";
     import {
@@ -5102,6 +5176,7 @@
     window.authService = {
       loginWithGoogle,
       logoutAdmin,
+      requestAccessWithGoogle,
       onAdminAuthStateChanged
     };
 

@@ -220,6 +220,66 @@ body.authenticated .auth-gatekeeper-overlay,
   display: block;
 }
 
+.auth-request-access {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  color: var(--muted, #51545a);
+  margin-top: -6px;
+}
+
+.auth-request-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent, #0071e3);
+  font-size: 0.85rem;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.auth-request-link:hover {
+  color: var(--accent-dark, #005bbd);
+  text-decoration: underline;
+}
+
+.auth-request-link:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+  text-decoration: none;
+}
+
+.auth-status-msg {
+  display: none;
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 0.86rem;
+  font-weight: 500;
+  text-align: center;
+  line-height: 1.4;
+}
+
+.auth-status-msg.show {
+  display: block;
+}
+
+.auth-status-msg.success {
+  background: #ecfdf3;
+  color: #166534;
+  border: 1px solid #bbf7d0;
+}
+
+.auth-status-msg.info {
+  background: #eef4ff;
+  color: #1e40af;
+  border: 1px solid #c7ddfe;
+}
+
 /* Spinner */
 .auth-spinner {
   display: inline-block;
