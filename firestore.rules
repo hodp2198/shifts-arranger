@@ -2,7 +2,7 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     // -------------------------------------------------------------
-    // Authorization Helpers
+    // Authorization & Request ID Helpers
     // -------------------------------------------------------------
     function hasVerifiedEmail() {
       return request.auth != null
@@ -12,6 +12,10 @@ service cloud.firestore {
 
     function normalizedEmail() {
       return request.auth.token.email.lower();
+    }
+
+    function reqIdForEmail(emailLower) {
+      return 'req_' + hashing.sha256(emailLower.toUtf8()).toHexString().lower();
     }
 
     function isBootstrapAdmin() {
@@ -30,13 +34,17 @@ service cloud.firestore {
     }
 
     function isApprovedInAccessRequests(emailLower) {
-      return exists(/databases/$(database)/documents/accessRequests/$(emailLower))
-        && get(/databases/$(database)/documents/accessRequests/$(emailLower)).data.status == 'approved';
+      return (exists(/databases/$(database)/documents/accessRequests/$(reqIdForEmail(emailLower)))
+              && get(/databases/$(database)/documents/accessRequests/$(reqIdForEmail(emailLower))).data.status == 'approved')
+        || (exists(/databases/$(database)/documents/accessRequests/$(emailLower))
+            && get(/databases/$(database)/documents/accessRequests/$(emailLower)).data.status == 'approved');
     }
 
     function isExplicitlyRevoked(emailLower) {
       return (exists(/databases/$(database)/documents/allowedUsers/$(emailLower))
               && get(/databases/$(database)/documents/allowedUsers/$(emailLower)).data.approved != true)
+        || (exists(/databases/$(database)/documents/accessRequests/$(reqIdForEmail(emailLower)))
+            && get(/databases/$(database)/documents/accessRequests/$(reqIdForEmail(emailLower))).data.status in ['rejected', 'revoked'])
         || (exists(/databases/$(database)/documents/accessRequests/$(emailLower))
             && get(/databases/$(database)/documents/accessRequests/$(emailLower)).data.status in ['rejected', 'revoked']);
     }
@@ -60,33 +68,79 @@ service cloud.firestore {
       allow write: if isBootstrapAdmin();
     }
 
-    match /accessRequests/{emailLower} {
+    match /accessRequests/{requestId} {
       allow get: if isBootstrapAdmin()
-        || (hasVerifiedEmail() && normalizedEmail() == emailLower);
+        || (hasVerifiedEmail()
+            && (requestId == reqIdForEmail(normalizedEmail())
+                || requestId == normalizedEmail()));
       allow list: if isBootstrapAdmin();
 
-      // Any verified Google user may submit a single pending access request for their own email.
-      // Duplicate requests are blocked by deterministic doc ID + create-only rule.
-      // Auto-approval is impossible: status must be 'pending' and updates/deletes are admin-only.
+      // Verified Google users can submit ONE pending access request under req_<sha256(email)>.
+      // Auto-approval is impossible: status must be 'pending' and notificationSent must be false.
       allow create: if isBootstrapAdmin()
         || (hasVerifiedEmail()
-        && normalizedEmail() == emailLower
-        && request.resource.data.keys().hasOnly([
-          'uid',
-          'email',
-          'emailLower',
-          'displayName',
-          'status',
-          'requestedAt'
-        ])
-        && request.resource.data.uid == request.auth.uid
-        && request.resource.data.email is string
-        && request.resource.data.email.lower() == emailLower
-        && request.resource.data.emailLower == emailLower
-        && request.resource.data.displayName is string
-        && request.resource.data.status == 'pending');
+            && requestId == reqIdForEmail(normalizedEmail())
+            && request.resource.data.keys().hasOnly([
+              'uid',
+              'name',
+              'displayName',
+              'email',
+              'emailLower',
+              'status',
+              'notificationSent',
+              'reopenCount',
+              'createdAt',
+              'requestedAt'
+            ])
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.name is string
+            && request.resource.data.displayName is string
+            && request.resource.data.email is string
+            && request.resource.data.email.lower() == normalizedEmail()
+            && request.resource.data.emailLower == normalizedEmail()
+            && request.resource.data.status == 'pending'
+            && request.resource.data.notificationSent == false
+            && request.resource.data.reopenCount == 0
+            && request.resource.data.createdAt == request.time
+            && request.resource.data.requestedAt == request.time);
 
-      allow update, delete: if isBootstrapAdmin();
+      // Verified Google users may resubmit ONLY their own previously 'rejected' request back to 'pending'.
+      // 'revoked', 'pending', and 'approved' statuses cannot be changed by non-admins.
+      allow update: if isBootstrapAdmin()
+        || (hasVerifiedEmail()
+            && requestId == reqIdForEmail(normalizedEmail())
+            && resource.data.status == 'rejected'
+            && resource.data.email is string
+            && resource.data.email.lower() == normalizedEmail()
+            && request.resource.data.keys().hasOnly([
+              'uid',
+              'name',
+              'displayName',
+              'email',
+              'emailLower',
+              'status',
+              'notificationSent',
+              'reopenCount',
+              'createdAt',
+              'requestedAt',
+              'reopenedAt'
+            ])
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.name is string
+            && request.resource.data.displayName is string
+            && request.resource.data.email is string
+            && request.resource.data.email.lower() == normalizedEmail()
+            && request.resource.data.emailLower == normalizedEmail()
+            && request.resource.data.status == 'pending'
+            && request.resource.data.notificationSent == false
+            && request.resource.data.reopenedAt == request.time
+            && request.resource.data.createdAt == resource.data.createdAt
+            && (
+              (!('reopenCount' in resource.data) && request.resource.data.reopenCount == 1)
+              || (resource.data.reopenCount is int && request.resource.data.reopenCount == resource.data.reopenCount + 1)
+            ));
+
+      allow delete: if isBootstrapAdmin();
     }
 
     // -------------------------------------------------------------

@@ -136,6 +136,8 @@ async function runBrowserAuthTests() {
         requestAccessExists: Boolean(document.getElementById('requestAccessBtn')),
         requestAccessText: document.getElementById('requestAccessBtn')?.textContent?.trim(),
         requestPromptText: document.getElementById('authRequestAccessRow')?.textContent?.trim(),
+        loginBtnDisabled: document.getElementById('googleLoginBtn')?.disabled,
+        requestAccessDisabled: document.getElementById('requestAccessBtn')?.disabled,
         unrelatedLocalKept: Boolean(localStorage.getItem('shifts-arranger-v4')),
         legacyDevFlagRemoved: localStorage.getItem('isolated_dev_auth_logged_in') === null
       })`,
@@ -153,6 +155,8 @@ async function runBrowserAuthTests() {
     assert.strictEqual(initData.requestAccessExists, true, "Request access link must exist");
     assert.strictEqual(initData.requestAccessText, "הגש בקשת גישה", "Link text must be 'הגש בקשת גישה'");
     assert.ok(initData.requestPromptText.includes("אין לך הרשאה?"), "Prompt text must include 'אין לך הרשאה?'");
+    assert.strictEqual(initData.loginBtnDisabled, false, "Login button must be enabled once initialization completes");
+    assert.strictEqual(initData.requestAccessDisabled, false, "Request access button must be enabled once initialization completes");
     assert.strictEqual(initData.unrelatedLocalKept, true, "Unrelated localStorage data must NOT be deleted");
     assert.strictEqual(initData.legacyDevFlagRemoved, true, "Legacy localStorage auth flag must be cleared on load");
     console.log("[PASS] 1. Initial login screen, Hebrew access request link, and selective legacy cleanup verified");

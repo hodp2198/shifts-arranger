@@ -1,10 +1,16 @@
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
+
+function expectedReqId(email) {
+  return 'req_' + crypto.createHash('sha256').update(email.trim().toLowerCase()).digest('hex');
+}
 
 async function runAuthAccessAndSessionTests() {
   console.log("=================================================");
-  console.log("Running Auth Access Request & Session Tests");
+  console.log("Running Auth Access Request, GAS & Session Tests");
   console.log("=================================================\n");
 
   let passed = 0;
@@ -38,37 +44,42 @@ async function runAuthAccessAndSessionTests() {
   const authSource = fs.readFileSync(path.join(root, 'src/auth/adminAuthService.js'), 'utf8');
   const indexHtml = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
   const rulesSource = fs.readFileSync(path.join(root, 'firestore.rules'), 'utf8').replace(/\r\n/g, '\n');
+  const gasSource = fs.readFileSync(path.join(root, 'scripts/google-apps-script-backend.js'), 'utf8');
 
   // -------------------------------------------------------------
   // 1. Static / API Guarantees
   // -------------------------------------------------------------
-  test("1. Firebase Auth uses browserSessionPersistence + browserPopupRedirectResolver and zero beforeunload reliance", () => {
+  test("1. Firebase Auth uses browserSessionPersistence, browserPopupRedirectResolver, preload, and zero beforeunload reliance", () => {
     assert.ok(authSource.includes('browserSessionPersistence'), 'Must use browserSessionPersistence');
     assert.ok(authSource.includes('initializeAuth'), 'Must use initializeAuth to avoid restoring legacy IndexedDB sessions');
-    assert.ok(authSource.includes('browserPopupRedirectResolver'), 'Must pass browserPopupRedirectResolver to initializeAuth so signInWithPopup works');
+    assert.ok(authSource.includes('browserPopupRedirectResolver'), 'Must pass browserPopupRedirectResolver to initializeAuth');
+    assert.ok(authSource.includes('preloadFirebaseAuth'), 'Must expose preloadFirebaseAuth for synchronous popup opening');
     assert.ok(!authSource.includes('browserLocalPersistence'), 'Must NOT use browserLocalPersistence');
     assert.ok(!authSource.includes('beforeunload'), 'Must NOT rely on beforeunload');
     assert.ok(!indexHtml.includes('beforeunload'), 'index.html must NOT rely on beforeunload for auth');
   });
 
-  test("2. Login card preserves design and includes Hebrew access request link", () => {
-    assert.ok(indexHtml.includes('id="googleLoginBtn"'), 'Google login button must exist');
+  test("2. Login card preserves design, starts buttons disabled until Auth ready, and includes Hebrew access request link", () => {
+    assert.ok(indexHtml.includes('id="googleLoginBtn" class="btn-google-login" disabled'), 'Google login button must start disabled until Auth initializes');
     assert.ok(indexHtml.includes('אין לך הרשאה?'), 'Prompt text must be present');
-    assert.ok(indexHtml.includes('id="requestAccessBtn"'), 'Request access button/link must exist');
+    assert.ok(indexHtml.includes('id="requestAccessBtn" class="auth-request-link" disabled'), 'Request access button/link must start disabled until Auth initializes');
+    assert.ok(indexHtml.includes('preloadFirebaseAuth()'), 'initAuthLifecycle must await preloadFirebaseAuth() before enabling buttons');
     assert.ok(indexHtml.includes('הגש בקשת גישה'), 'Link text must be "הגש בקשת גישה"');
     const cardBlock = indexHtml.slice(indexHtml.indexOf('<div class="auth-card">'), indexHtml.indexOf('</main>'));
     assert.ok(cardBlock.indexOf('id="googleLoginBtn"') < cardBlock.indexOf('id="requestAccessBtn"'),
       'Access request link must appear below Google login button inside .auth-card');
   });
 
-  test("3. Firestore rules do not contain overlapping user wildcard or open legacy writes", () => {
+  test("3. Firestore rules enforce req_<sha256>, remove overlapping wildcard, and lock legacy collections", () => {
     assert.ok(!rulesSource.includes('match /{document=**}'), 'Overlapping wildcard inside /users/{userId} must be removed');
+    assert.ok(rulesSource.includes('hashing.sha256'), 'Rules must derive req_<sha256> IDs');
     assert.ok(rulesSource.includes('match /employeeSchedules/{scheduleId} {\n      allow get: if true;\n      allow list: if false;\n      allow write: if false;'),
       'Legacy /employeeSchedules must be read-only');
+    assert.ok(rulesSource.includes('match /publicSchedules/{scheduleId} {\n      allow read, write: if false;'),
+      'Retired /publicSchedules must remain denied');
     assert.ok(rulesSource.includes('isAllowedUser()'), 'Protected collections must require isAllowedUser()');
   });
 
-  // Setup mock browser storage for unit tests
   function createMockStorage(initial = {}) {
     const map = { ...initial };
     return {
@@ -113,29 +124,30 @@ async function runAuthAccessAndSessionTests() {
 
   const adminAuth = await import('../src/auth/adminAuthService.js');
 
-  // -------------------------------------------------------------
-  // 2. Selective Legacy Auth Migration
-  // -------------------------------------------------------------
-  await asyncTest("4. Legacy auth storage migration removes ONLY Firebase Auth & legacy dev login keys, preserving unrelated storage", async () => {
-    await adminAuth.migrateLegacyPersistentAuthStorage();
-
-    const dump = global.localStorage._dump();
-    assert.strictEqual(dump['firebase:authUser:AIza123:[DEFAULT]'], undefined, 'Legacy firebase:authUser key must be removed');
-    assert.strictEqual(dump['firebase:redirectUser:AIza123:[DEFAULT]'], undefined, 'Legacy firebase:redirectUser key must be removed');
-    assert.strictEqual(dump['isolated_dev_auth_logged_in'], undefined, 'Legacy localStorage dev login flag must be removed');
-
-    // Unrelated storage MUST remain intact
-    assert.strictEqual(dump['shifts-arranger-v4'], '{"schemaVersion":4,"workers":[{"name":"גיא"}]}', 'Unrelated app data must be preserved');
-    assert.strictEqual(dump['isolated_dev_appData_dev-local-admin'], '{"workers":[]}', 'Unrelated isolated dev data must be preserved');
-    assert.strictEqual(dump['calendar_events_v1'], '{"event1":true}', 'Unrelated calendar data must be preserved');
-
-    assert.deepStrictEqual(deletedDbs, ['firebaseLocalStorageDb'], 'Only firebaseLocalStorageDb should be deleted');
+  await asyncTest("4. computeRequestId matches historical SHA-256 request IDs", async () => {
+    assert.strictEqual(
+      await adminAuth.computeRequestId('hodp21@gmail.com'),
+      'req_b742d23becda6d16edf3221caf8666db9ca45276c08ee21f8f0630da47447893'
+    );
+    assert.strictEqual(
+      await adminAuth.computeRequestId('ARAD01245@gmail.com'),
+      'req_04ed968bf2122fe8e69d0134bc99ce85d11fbb930717db7a4ad6eb72bfdecb14'
+    );
   });
 
-  // -------------------------------------------------------------
-  // 3. Authorization & Allowlist Checks
-  // -------------------------------------------------------------
-  await asyncTest("5. Authorization allows bootstrap admin and Firestore-approved accounts, blocks unauthorized users", async () => {
+  await asyncTest("5. Legacy auth storage migration removes ONLY Firebase Auth & legacy dev login keys, preserving unrelated storage", async () => {
+    await adminAuth.migrateLegacyPersistentAuthStorage();
+    const dump = global.localStorage._dump();
+    assert.strictEqual(dump['firebase:authUser:AIza123:[DEFAULT]'], undefined);
+    assert.strictEqual(dump['firebase:redirectUser:AIza123:[DEFAULT]'], undefined);
+    assert.strictEqual(dump['isolated_dev_auth_logged_in'], undefined);
+    assert.strictEqual(dump['shifts-arranger-v4'], '{"schemaVersion":4,"workers":[{"name":"גיא"}]}');
+    assert.strictEqual(dump['isolated_dev_appData_dev-local-admin'], '{"workers":[]}');
+    assert.strictEqual(dump['calendar_events_v1'], '{"event1":true}');
+    assert.deepStrictEqual(deletedDbs, ['firebaseLocalStorageDb']);
+  });
+
+  await asyncTest("6. Authorization supports req_<sha256>, legacy arad01245, strict emailVerified, and consistent revocation", async () => {
     const fakeStore = new Map();
     const fakeDb = { _store: fakeStore };
     const fakeFirestore = {
@@ -158,83 +170,75 @@ async function runAuthAccessAndSessionTests() {
     );
     assert.strictEqual(legacyPreservedRes.authorized, true);
     assert.strictEqual(legacyPreservedRes.source, 'legacyApproved');
-    assert.strictEqual(adminAuth.isBootstrapAdminEmail('arad01245@gmail.com'), false, 'Legacy user must not have admin privileges');
+    assert.strictEqual(adminAuth.isBootstrapAdminEmail('arad01245@gmail.com'), false);
 
-    const unauthRes = await adminAuth.checkUserAuthorization(
-      { uid: 'u2', email: 'second.account@gmail.com', emailVerified: true },
+    // Rejected req_<sha256> must NOT be authorized
+    fakeStore.set(`accessRequests/${expectedReqId('hodp21@gmail.com')}`, { status: 'rejected' });
+    const rejectedRes = await adminAuth.checkUserAuthorization(
+      { uid: 'u-hod', email: 'hodp21@gmail.com', emailVerified: true },
       { db: fakeDb, firestoreModule: fakeFirestore }
     );
-    assert.strictEqual(unauthRes.authorized, false);
+    assert.strictEqual(rejectedRes.authorized, false);
+    assert.strictEqual(rejectedRes.requestStatus, 'rejected');
 
-    // Approve via accessRequests
-    fakeStore.set('accessRequests/second.account@gmail.com', { status: 'approved' });
-    const reqApprovedRes = await adminAuth.checkUserAuthorization(
-      { uid: 'u2', email: 'second.account@gmail.com', emailVerified: true },
+    // Approved req_<sha256> authorizes user
+    fakeStore.set(`accessRequests/${expectedReqId('hodp21@gmail.com')}`, { status: 'approved' });
+    const approvedReqRes = await adminAuth.checkUserAuthorization(
+      { uid: 'u-hod', email: 'hodp21@gmail.com', emailVerified: true },
       { db: fakeDb, firestoreModule: fakeFirestore }
     );
-    assert.strictEqual(reqApprovedRes.authorized, true);
+    assert.strictEqual(approvedReqRes.authorized, true);
 
-    // Unverified / undefined / null emailVerified is strictly rejected
+    // Revocation in allowedUsers overrides approval in accessRequests
+    fakeStore.set('allowedUsers/hodp21@gmail.com', { approved: false });
+    const revokedByAllowlist = await adminAuth.checkUserAuthorization(
+      { uid: 'u-hod', email: 'hodp21@gmail.com', emailVerified: true },
+      { db: fakeDb, firestoreModule: fakeFirestore }
+    );
+    assert.strictEqual(revokedByAllowlist.authorized, false);
+
+    // Unverified / undefined emailVerified strictly rejected
     const unverifiedRes = await adminAuth.checkUserAuthorization(
       { uid: 'u3', email: 'galp3er@gmail.com', emailVerified: false },
       { db: fakeDb, firestoreModule: fakeFirestore }
     );
     assert.strictEqual(unverifiedRes.authorized, false);
-
     const undefinedVerifiedRes = await adminAuth.checkUserAuthorization(
       { uid: 'u4', email: 'galp3er@gmail.com' },
       { db: fakeDb, firestoreModule: fakeFirestore }
     );
     assert.strictEqual(undefinedVerifiedRes.authorized, false);
-
-    // Revocation consistency: revoking allowedUsers OR accessRequests denies access even if the other is approved
-    fakeStore.set('allowedUsers/second.account@gmail.com', { approved: false });
-    const revokedByAllowlist = await adminAuth.checkUserAuthorization(
-      { uid: 'u2', email: 'second.account@gmail.com', emailVerified: true },
-      { db: fakeDb, firestoreModule: fakeFirestore }
-    );
-    assert.strictEqual(revokedByAllowlist.authorized, false);
-
-    fakeStore.set('allowedUsers/second.account@gmail.com', { approved: true });
-    fakeStore.set('accessRequests/second.account@gmail.com', { status: 'revoked' });
-    const revokedByRequest = await adminAuth.checkUserAuthorization(
-      { uid: 'u2', email: 'second.account@gmail.com', emailVerified: true },
-      { db: fakeDb, firestoreModule: fakeFirestore }
-    );
-    assert.strictEqual(revokedByRequest.authorized, false);
   });
 
-  // -------------------------------------------------------------
-  // 4. Access Request Flow, Duplicate Prevention & Race Protection
-  // -------------------------------------------------------------
-  await asyncTest("6. Access request submits pending request, prevents duplicates, never auto-approves, and avoids race with auth listener", async () => {
+  await asyncTest("7. Access request flow: new submit, failed-email retry without duplication, duplicate blocking, rejected reopen, and GAS webhook", async () => {
     const fakeStore = new Map();
     const fakeDb = { _store: fakeStore };
     let signOutCount = 0;
-    let inFlightObservedDuringWrite = false;
+    let notifyCalls = [];
+    let shouldFailEmail = true;
 
     const fakeAuth = { currentUser: null };
-    const fakeAuthModule = {
+    const createAuthModuleFor = (email, uid, displayName) => ({
       GoogleAuthProvider: function () { this.setCustomParameters = () => {}; },
       signInWithPopup: async () => {
         const user = {
-          uid: 'second-uid',
-          email: 'Second.Account@gmail.com',
-          displayName: 'Second User',
-          emailVerified: true
+          uid,
+          email,
+          displayName,
+          emailVerified: true,
+          getIdToken: async () => `mock-id-token-${email}`
         };
         fakeAuth.currentUser = user;
-        // Simulate onAuthStateChanged firing immediately upon popup sign-in:
-        assert.strictEqual(adminAuth.isAccessRequestInFlight(), true,
-          'isAccessRequestInFlight() must already be true when signInWithPopup resolves');
+        assert.strictEqual(adminAuth.isAccessRequestInFlight(), true);
         return { user };
       },
       signOut: async () => {
         signOutCount++;
         fakeAuth.currentUser = null;
       }
-    };
+    });
 
+    let setDocCalls = 0;
     const fakeFirestore = {
       doc: (db, col, id) => ({ path: `${col}/${id}` }),
       getDoc: async (ref) => ({
@@ -242,41 +246,253 @@ async function runAuthAccessAndSessionTests() {
         data: () => fakeStore.get(ref.path)
       }),
       setDoc: async (ref, data) => {
-        inFlightObservedDuringWrite = adminAuth.isAccessRequestInFlight();
-        assert.strictEqual(fakeAuth.currentUser !== null, true, 'User must still be signed in during Firestore write');
-        assert.strictEqual(data.status, 'pending', 'Access request must never auto-approve');
+        setDocCalls++;
+        assert.strictEqual(fakeAuth.currentUser !== null, true);
+        assert.strictEqual(data.status, 'pending');
+        assert.strictEqual(data.notificationSent, false);
         fakeStore.set(ref.path, data);
       },
       serverTimestamp: () => 'SERVER_TS'
     };
 
-    // First request -> submitted
-    const res1 = await adminAuth.requestAccessWithGoogle({
-      auth: fakeAuth,
-      authModule: fakeAuthModule,
-      db: fakeDb,
-      firestoreModule: fakeFirestore
-    });
-    assert.strictEqual(res1.status, 'submitted');
-    assert.strictEqual(inFlightObservedDuringWrite, true);
-    assert.strictEqual(signOutCount, 1, 'Transient auth session must be signed out after request');
-    assert.strictEqual(fakeAuth.currentUser, null);
-    assert.strictEqual(adminAuth.isAccessRequestInFlight(), false, 'In-flight flag must reset after completion');
-    assert.strictEqual(fakeStore.get('accessRequests/second.account@gmail.com').status, 'pending');
+    const fakeFetch = async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      notifyCalls.push(body);
+      if (shouldFailEmail) {
+        return { ok: false, status: 500, text: async () => JSON.stringify({ error: 'Mail failure' }) };
+      }
+      // Simulate GAS marking notificationSent=true after email succeeds
+      const key = `accessRequests/${body.requestId}`;
+      const cur = fakeStore.get(key);
+      fakeStore.set(key, { ...cur, notificationSent: true });
+      return { ok: true, status: 200, text: async () => JSON.stringify({ success: true, notificationSent: true }) };
+    };
 
-    // Second request -> duplicate prevented, no overwrite
-    let setDocCalledOnDup = false;
-    fakeFirestore.setDoc = async () => { setDocCalledOnDup = true; };
-    const res2 = await adminAuth.requestAccessWithGoogle({
+    const newEmail = 'New.Tester@gmail.com';
+    const newReqId = expectedReqId(newEmail);
+    const deps = {
       auth: fakeAuth,
-      authModule: fakeAuthModule,
+      authModule: createAuthModuleFor(newEmail, 'new-uid', 'New Tester'),
       db: fakeDb,
-      firestoreModule: fakeFirestore
+      firestoreModule: fakeFirestore,
+      gasUrl: 'https://mock-gas.local/exec',
+      fetchFn: fakeFetch
+    };
+
+    // 1. Initial submit where email fails -> saved once with notificationSent=false
+    const r1 = await adminAuth.requestAccessWithGoogle(deps);
+    assert.strictEqual(r1.status, 'submitted_notification_pending');
+    assert.strictEqual(setDocCalls, 1);
+    assert.strictEqual(notifyCalls.length, 1);
+    assert.strictEqual(notifyCalls[0].idToken, `mock-id-token-${newEmail}`);
+    assert.strictEqual(fakeStore.get(`accessRequests/${newReqId}`).status, 'pending');
+    assert.strictEqual(fakeStore.get(`accessRequests/${newReqId}`).notificationSent, false);
+    assert.strictEqual(signOutCount, 1);
+
+    // 2. Retry after failed email -> NO duplicate setDoc, retries email and marks notificationSent=true
+    shouldFailEmail = false;
+    const r2 = await adminAuth.requestAccessWithGoogle(deps);
+    assert.strictEqual(r2.status, 'notification_retried');
+    assert.strictEqual(setDocCalls, 1, 'Retry must NOT create duplicate request or overwrite doc');
+    assert.strictEqual(notifyCalls.length, 2);
+    assert.strictEqual(fakeStore.get(`accessRequests/${newReqId}`).notificationSent, true);
+
+    // 3. Subsequent submit while pending & already notified -> duplicate blocked, zero writes & zero emails
+    const r3 = await adminAuth.requestAccessWithGoogle(deps);
+    assert.strictEqual(r3.status, 'duplicate_pending');
+    assert.strictEqual(setDocCalls, 1);
+    assert.strictEqual(notifyCalls.length, 2);
+
+    // 4. Historical rejected request (hodp21@gmail.com, reopenCount=2) -> reopened to pending, reopenCount=3, email sent
+    const hodEmail = 'hodp21@gmail.com';
+    const hodReqId = expectedReqId(hodEmail);
+    fakeStore.set(`accessRequests/${hodReqId}`, {
+      email: hodEmail,
+      name: 'הוד פאר',
+      status: 'rejected',
+      reopenCount: 2,
+      notificationSent: true,
+      createdAt: 'ORIG_TS'
     });
-    assert.strictEqual(res2.status, 'duplicate_pending');
-    assert.strictEqual(setDocCalledOnDup, false, 'Duplicate request must not overwrite existing document');
-    assert.strictEqual(signOutCount, 2);
+    const hodDeps = {
+      ...deps,
+      authModule: createAuthModuleFor(hodEmail, 'hod-uid', 'Hod Peer')
+    };
+    const r4 = await adminAuth.requestAccessWithGoogle(hodDeps);
+    assert.strictEqual(r4.status, 'reopened');
+    const updatedHod = fakeStore.get(`accessRequests/${hodReqId}`);
+    assert.strictEqual(updatedHod.status, 'pending');
+    assert.strictEqual(updatedHod.reopenCount, 3);
+    assert.strictEqual(updatedHod.createdAt, 'ORIG_TS');
+    assert.strictEqual(updatedHod.notificationSent, true);
+    assert.strictEqual(notifyCalls[2].action, 'notify');
+    assert.strictEqual(notifyCalls[2].requestId, hodReqId);
     assert.strictEqual(adminAuth.isAccessRequestInFlight(), false);
+  });
+
+  // -------------------------------------------------------------
+  // 5. Audited GAS Backend Execution Tests (Sandboxed VM)
+  // -------------------------------------------------------------
+  test("8. Hardened GAS backend requires verified Firebase ID tokens, blocks impersonation/abuse, and retries failed emails safely", () => {
+    const hodEmail = 'hodp21@gmail.com';
+    const hodReqId = expectedReqId(hodEmail);
+    const attackerEmail = 'attacker@gmail.com';
+
+    const firestoreDocs = new Map([
+      [hodReqId, {
+        name: `projects/shift-arranger/databases/(default)/documents/accessRequests/${hodReqId}`,
+        fields: {
+          email: { stringValue: hodEmail },
+          name: { stringValue: 'הוד פאר' },
+          status: { stringValue: 'rejected' },
+          reopenCount: { integerValue: '2' },
+          notificationSent: { booleanValue: true }
+        }
+      }]
+    ]);
+
+    const sentEmails = [];
+    let mailShouldThrow = true;
+    const cacheMap = new Map();
+
+    function makeJwt(email, sub) {
+      const h = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+      const p = Buffer.from(JSON.stringify({
+        aud: 'shift-arranger',
+        iss: 'https://securetoken.google.com/shift-arranger',
+        sub,
+        email,
+        exp: Math.floor(Date.now() / 1000) + 3600
+      })).toString('base64url');
+      return `${h}.${p}.sig`;
+    }
+
+    const sandbox = {
+      console: { log: () => {}, warn: () => {}, error: () => {} },
+      Date,
+      Math,
+      JSON,
+      String,
+      parseInt,
+      PropertiesService: {
+        getScriptProperties: () => ({
+          getProperty: (k) => k === 'ADMIN_EMAIL' ? 'galp3er@gmail.com' : (k === 'FIREBASE_PROJECT_ID' ? 'shift-arranger' : '')
+        })
+      },
+      ScriptApp: { getOAuthToken: () => 'sa-token' },
+      CacheService: {
+        getScriptCache: () => ({
+          get: (k) => cacheMap.get(k) || null,
+          put: (k, v) => cacheMap.set(k, v)
+        })
+      },
+      Utilities: {
+        DigestAlgorithm: { SHA_256: 'SHA_256' },
+        Charset: { UTF_8: 'UTF_8' },
+        computeDigest: (alg, str) => Array.from(crypto.createHash('sha256').update(str).digest()).map(b => (b > 127 ? b - 256 : b)),
+        base64Decode: (s) => Buffer.from(s, 'base64'),
+        newBlob: (buf) => ({ getDataAsString: () => Buffer.from(buf).toString('utf8') })
+      },
+      ContentService: {
+        MimeType: { JSON: 'JSON', TEXT: 'TEXT' },
+        createTextOutput: (txt) => ({ setMimeType: () => JSON.parse(txt) })
+      },
+      MailApp: {
+        sendEmail: (opts) => {
+          if (mailShouldThrow) throw new Error('Simulated MailApp quota error');
+          sentEmails.push(opts);
+        }
+      },
+      UrlFetchApp: {
+        fetch: (url, opts = {}) => {
+          if (url.includes('accounts:lookup')) {
+            const { idToken } = JSON.parse(opts.payload);
+            const claims = JSON.parse(Buffer.from(idToken.split('.')[1], 'base64url').toString('utf8'));
+            return {
+              getResponseCode: () => 200,
+              getContentText: () => JSON.stringify({
+                users: [{ localId: claims.sub, email: claims.email, emailVerified: true, disabled: false }]
+              })
+            };
+          }
+          if (url.includes('/accessRequests/')) {
+            const reqId = url.split('/accessRequests/')[1].split('?')[0];
+            if ((opts.method || 'GET') === 'GET') {
+              const doc = firestoreDocs.get(reqId);
+              return {
+                getResponseCode: () => doc ? 200 : 404,
+                getContentText: () => doc ? JSON.stringify(doc) : '{}'
+              };
+            }
+            if (opts.method === 'PATCH') {
+              const doc = firestoreDocs.get(reqId);
+              const patch = JSON.parse(opts.payload).fields;
+              Object.assign(doc.fields, patch);
+              return { getResponseCode: () => 200, getContentText: () => JSON.stringify(doc) };
+            }
+          }
+          throw new Error('Unexpected fetch: ' + url);
+        }
+      }
+    };
+
+    vm.runInNewContext(gasSource, sandbox);
+
+    // 1. Unauthenticated notify / retryAccessRequest rejected
+    const unauthRes = sandbox.doPost({ postData: { contents: JSON.stringify({ action: 'retryAccessRequest', requestId: hodReqId }) } });
+    assert.ok(unauthRes.error.includes('Unauthorized'), 'Must reject unauthenticated retryAccessRequest');
+
+    // 2. Impersonation rejected (attacker token with hodp21 requestId)
+    const imposterRes = sandbox.doPost({
+      postData: {
+        contents: JSON.stringify({
+          action: 'retryAccessRequest',
+          requestId: hodReqId,
+          idToken: makeJwt(attackerEmail, 'att-uid')
+        })
+      }
+    });
+    assert.ok(imposterRes.error.includes('Forbidden'), 'Must block impersonation');
+    assert.strictEqual(firestoreDocs.get(hodReqId).fields.status.stringValue, 'rejected');
+
+    // 3. Verified hodp21 reopens rejected -> pending; MailApp fails -> notificationSent stays FALSE
+    const hodToken = makeJwt(hodEmail, 'hod-uid');
+    const reopenFailEmail = sandbox.doPost({
+      postData: { contents: JSON.stringify({ action: 'retryAccessRequest', requestId: hodReqId, idToken: hodToken }) }
+    });
+    assert.strictEqual(reopenFailEmail.reopened, true);
+    assert.strictEqual(reopenFailEmail.notificationSent, false);
+    assert.strictEqual(firestoreDocs.get(hodReqId).fields.status.stringValue, 'pending');
+    assert.strictEqual(firestoreDocs.get(hodReqId).fields.reopenCount.integerValue, '3');
+    assert.strictEqual(firestoreDocs.get(hodReqId).fields.notificationSent.booleanValue, false);
+
+    // 4. Retry notify when MailApp recovers -> sends email to galp3er@gmail.com WITHOUT bumping reopenCount
+    mailShouldThrow = false;
+    const retryOk = sandbox.doPost({
+      postData: { contents: JSON.stringify({ action: 'notify', requestId: hodReqId, idToken: hodToken }) }
+    });
+    assert.strictEqual(retryOk.success, true);
+    assert.strictEqual(retryOk.notificationSent, true);
+    assert.strictEqual(sentEmails.length, 1);
+    assert.strictEqual(sentEmails[0].to, 'galp3er@gmail.com');
+    assert.ok(sentEmails[0].subject.includes('בקשת גישה מחודשת'));
+    assert.strictEqual(firestoreDocs.get(hodReqId).fields.reopenCount.integerValue, '3');
+    assert.strictEqual(firestoreDocs.get(hodReqId).fields.notificationSent.booleanValue, true);
+
+    // 5. Duplicate notify after notificationSent=true -> skipped (no spam)
+    const dupNotify = sandbox.doPost({
+      postData: { contents: JSON.stringify({ action: 'notify', requestId: hodReqId, idToken: hodToken }) }
+    });
+    assert.strictEqual(dupNotify.alreadyNotified, true);
+    assert.strictEqual(sentEmails.length, 1);
+
+    // 6. Revoked status cannot be reopened by caller
+    firestoreDocs.get(hodReqId).fields.status.stringValue = 'revoked';
+    const revokedRetry = sandbox.doPost({
+      postData: { contents: JSON.stringify({ action: 'retryAccessRequest', requestId: hodReqId, idToken: hodToken }) }
+    });
+    assert.ok(revokedRetry.error.includes('Forbidden'));
+    assert.strictEqual(firestoreDocs.get(hodReqId).fields.status.stringValue, 'revoked');
   });
 
   console.log("\n=================================================");

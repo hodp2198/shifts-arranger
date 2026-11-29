@@ -7,7 +7,10 @@ import {
 } from "../../firebase-config.js";
 
 let authInstance = null;
+let firebaseAuthModule = null;
+let authReadyPromise = null;
 let firestoreInstance = null;
+let firestoreModuleCache = null;
 let isAuthEmulatorConnected = false;
 let isFirestoreEmulatorConnected = false;
 let legacyMigrationPromise = null;
@@ -17,6 +20,9 @@ const localAuthListeners = new Set();
 
 const LOCAL_DEV_AUTH_STORAGE_KEY = "isolated_dev_auth_logged_in";
 const FIREBASE_LEGACY_DB_NAME = "firebaseLocalStorageDb";
+
+export const DEFAULT_GAS_BACKEND_URL =
+  "https://script.google.com/macros/s/AKfycbxT1w9cSUVkRKNS7KeQEZJB9yUXXh3LWchwN5nrqwl4Z8fIeKcS4cUWX7sDX3l9bh0k/exec";
 
 // Bootstrap allowlist of authorized admin emails.
 // Additional users are approved in Firestore (`accessRequests` status='approved' or `allowedUsers` approved=true).
@@ -39,6 +45,22 @@ export const LOCAL_DEV_ADMIN_USER = {
 
 export function normalizeEmail(email) {
   return typeof email === "string" ? email.trim().toLowerCase() : "";
+}
+
+/**
+ * Computes deterministic req_<sha256(emailLower)> document ID matching historical accessRequests.
+ */
+export async function computeRequestId(email) {
+  const normalized = normalizeEmail(email);
+  if (!normalized) return "";
+  const data = new TextEncoder().encode(normalized);
+  const hashBuffer = await crypto.subtle.digest("SHA-256", data);
+  return (
+    "req_" +
+    Array.from(new Uint8Array(hashBuffer))
+      .map(b => b.toString(16).padStart(2, "0"))
+      .join("")
+  );
 }
 
 export function isBootstrapAdminEmail(email) {
@@ -178,9 +200,13 @@ async function getAuthFirestore() {
     throw new Error("FAIL-CLOSED: גישה לשרת הייצור חסומה מסביבת פיתוח מקומית ללא אימולטור.");
   }
 
+  if (!firestoreModuleCache) {
+    firestoreModuleCache = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-firestore.js");
+  }
+
   if (!firestoreInstance) {
     const { initializeApp, getApps, getApp } = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-app.js");
-    const { getFirestore, connectFirestoreEmulator } = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-firestore.js");
+    const { getFirestore, connectFirestoreEmulator } = firestoreModuleCache;
     const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
     firestoreInstance = getFirestore(app);
 
@@ -194,7 +220,7 @@ async function getAuthFirestore() {
     }
   }
 
-  return firestoreInstance;
+  return { db: firestoreInstance, firestoreModule: firestoreModuleCache };
 }
 
 export async function getFirebaseAuth() {
@@ -209,47 +235,108 @@ export async function getFirebaseAuth() {
     throw new Error("FAIL-CLOSED: התחברות לשרת הייצור חסומה מסביבת פיתוח מקומית ללא אימולטור.");
   }
 
-  if (!authInstance) {
-    // Clear legacy persistent Firebase Auth storage before initializing session-only Auth.
-    await migrateLegacyPersistentAuthStorage();
-
-    const { initializeApp, getApps, getApp } = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-app.js");
-    const {
-      initializeAuth,
-      getAuth,
-      connectAuthEmulator,
-      setPersistence,
-      browserSessionPersistence,
-      browserPopupRedirectResolver
-    } = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
-
-    const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
-    try {
-      authInstance = initializeAuth(app, {
-        persistence: browserSessionPersistence,
-        popupRedirectResolver: browserPopupRedirectResolver
-      });
-    } catch (initErr) {
-      if (initErr?.code === "auth/already-initialized") {
-        authInstance = getAuth(app);
-        await setPersistence(authInstance, browserSessionPersistence);
-      } else {
-        throw initErr;
-      }
-    }
-
-    if (isLocal && emulatorActive && !isAuthEmulatorConnected) {
-      try {
-        connectAuthEmulator(authInstance, EMULATOR_CONFIG.auth.url, { disableWarnings: true });
-        isAuthEmulatorConnected = true;
-        console.info(`[Auth] Connected to local emulator at ${EMULATOR_CONFIG.auth.url}`);
-      } catch (e) {
-        console.warn("[Auth] Emulator connection warning:", e);
-      }
-    }
+  if (authInstance && firebaseAuthModule) {
+    return authInstance;
   }
 
-  return authInstance;
+  if (!authReadyPromise) {
+    authReadyPromise = (async () => {
+      // Clear legacy persistent Firebase Auth storage before initializing session-only Auth.
+      await migrateLegacyPersistentAuthStorage();
+
+      const [{ initializeApp, getApps, getApp }, authMod] = await Promise.all([
+        import("https://www.gstatic.com/firebasejs/12.16.0/firebase-app.js"),
+        import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js")
+      ]);
+      firebaseAuthModule = authMod;
+
+      const {
+        initializeAuth,
+        getAuth,
+        connectAuthEmulator,
+        setPersistence,
+        browserSessionPersistence,
+        browserPopupRedirectResolver
+      } = firebaseAuthModule;
+
+      const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+      try {
+        authInstance = initializeAuth(app, {
+          persistence: browserSessionPersistence,
+          popupRedirectResolver: browserPopupRedirectResolver
+        });
+      } catch (initErr) {
+        if (initErr?.code === "auth/already-initialized") {
+          authInstance = getAuth(app);
+          await setPersistence(authInstance, browserSessionPersistence);
+        } else {
+          throw initErr;
+        }
+      }
+
+      if (isLocal && emulatorActive && !isAuthEmulatorConnected) {
+        try {
+          connectAuthEmulator(authInstance, EMULATOR_CONFIG.auth.url, { disableWarnings: true });
+          isAuthEmulatorConnected = true;
+          console.info(`[Auth] Connected to local emulator at ${EMULATOR_CONFIG.auth.url}`);
+        } catch (e) {
+          console.warn("[Auth] Emulator connection warning:", e);
+        }
+      }
+
+      return authInstance;
+    })().catch(err => {
+      authReadyPromise = null;
+      throw err;
+    });
+  }
+
+  return authReadyPromise;
+}
+
+/**
+ * Eagerly initializes Firebase Auth & Firestore modules on page load so
+ * signInWithPopup executes synchronously within the click handler gesture.
+ */
+export async function preloadFirebaseAuth() {
+  const isLocal = isLocalEnvironment();
+  if (isLocal) {
+    const emulatorActive = await probeEmulator();
+    if (!emulatorActive) return null;
+  }
+  const [auth] = await Promise.all([
+    getFirebaseAuth(),
+    getAuthFirestore().catch(() => null)
+  ]);
+  return auth;
+}
+
+async function signInWithGooglePopupSyncAware(deps = {}) {
+  let auth = deps.auth || authInstance;
+  let authMod = deps.authModule || firebaseAuthModule;
+
+  if (!auth || !authMod) {
+    auth = deps.auth || await getFirebaseAuth();
+    authMod = deps.authModule || firebaseAuthModule || await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
+  }
+
+  const { GoogleAuthProvider, signInWithPopup, signOut } = authMod;
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+
+  // Call signInWithPopup directly with zero preceding awaits when pre-warmed
+  // so browsers preserve the synchronous user-activation token.
+  let result;
+  try {
+    result = await signInWithPopup(auth, provider);
+  } catch (error) {
+    const translated = new Error(translateAuthError(error));
+    translated.code = error?.code;
+    translated.originalError = error;
+    throw translated;
+  }
+
+  return { auth, signOut, user: result?.user || null };
 }
 
 export async function checkUserAuthorization(user, deps = {}) {
@@ -267,37 +354,50 @@ export async function checkUserAuthorization(user, deps = {}) {
   }
 
   try {
-    const db = deps.db || await getAuthFirestore();
-    const firestoreModule = deps.firestoreModule || await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-firestore.js");
+    const firestoreCtx = (deps.db && deps.firestoreModule)
+      ? { db: deps.db, firestoreModule: deps.firestoreModule }
+      : await getAuthFirestore();
+    const { db, firestoreModule } = firestoreCtx;
     const { doc, getDoc } = firestoreModule;
+    const reqId = await computeRequestId(emailLower);
 
-    const [allowSnap, reqSnap] = await Promise.all([
+    const [allowSnap, hashedReqSnap, emailReqSnap] = await Promise.all([
       getDoc(doc(db, "allowedUsers", emailLower)),
+      getDoc(doc(db, "accessRequests", reqId)),
       getDoc(doc(db, "accessRequests", emailLower))
     ]);
 
     const allowExists = allowSnap.exists();
     const allowApproved = allowExists && allowSnap.data()?.approved === true;
-    const reqExists = reqSnap.exists();
-    const reqStatus = reqExists ? (reqSnap.data()?.status || "pending") : "none";
+
+    const reqStatuses = [];
+    if (hashedReqSnap.exists()) reqStatuses.push(hashedReqSnap.data()?.status || "pending");
+    if (emailReqSnap.exists()) reqStatuses.push(emailReqSnap.data()?.status || "pending");
+
+    const hasRevokedStatus = reqStatuses.some(s => s === "rejected" || s === "revoked");
+    const hasApprovedReq = reqStatuses.includes("approved");
+    const primaryStatus = reqStatuses[0] || "none";
 
     // Explicit revocation in either collection overrides approval in the other
     if (allowExists && !allowApproved) {
       return {
         authorized: false,
-        requestStatus: (reqStatus === "rejected" || reqStatus === "revoked") ? reqStatus : "revoked"
+        requestStatus: hasRevokedStatus ? (reqStatuses.find(s => s === "rejected" || s === "revoked") || "revoked") : "revoked"
       };
     }
 
-    if (reqExists && (reqStatus === "rejected" || reqStatus === "revoked")) {
-      return { authorized: false, requestStatus: reqStatus };
+    if (hasRevokedStatus) {
+      return {
+        authorized: false,
+        requestStatus: reqStatuses.find(s => s === "rejected" || s === "revoked")
+      };
     }
 
     if (allowApproved) {
       return { authorized: true, source: "allowedUsers" };
     }
 
-    if (reqExists && reqStatus === "approved") {
+    if (hasApprovedReq) {
       return { authorized: true, source: "accessRequests" };
     }
 
@@ -305,7 +405,7 @@ export async function checkUserAuthorization(user, deps = {}) {
       return { authorized: true, source: "legacyApproved" };
     }
 
-    return { authorized: false, requestStatus: reqStatus };
+    return { authorized: false, requestStatus: primaryStatus };
   } catch (err) {
     console.warn("[Auth] Authorization check failed:", err);
     return { authorized: false, reason: "verification_failed", error: err };
@@ -345,8 +445,10 @@ function buildUnauthorizedError(email, requestStatus) {
   let message = `החשבון ${email} אינו מורשה לגשת למערכת. ניתן להגיש בקשת גישה באמצעות הקישור למטה.`;
   if (requestStatus === "pending") {
     message = `בקשת הגישה עבור ${email} עדיין ממתינה לאישור מנהל.`;
-  } else if (requestStatus === "rejected" || requestStatus === "revoked") {
-    message = `בקשת הגישה עבור ${email} נדחתה או בוטלה.`;
+  } else if (requestStatus === "rejected") {
+    message = `בקשת הגישה עבור ${email} נדחתה. ניתן להגיש בקשה מחודשת באמצעות הקישור למטה.`;
+  } else if (requestStatus === "revoked") {
+    message = `הרשאת הגישה עבור ${email} בוטלה.`;
   }
   const err = new Error(message);
   err.code = "auth/unauthorized-user";
@@ -354,7 +456,34 @@ function buildUnauthorizedError(email, requestStatus) {
   return err;
 }
 
-export async function loginWithGoogle() {
+export async function dispatchAccessRequestNotification({ action = "notify", requestId, idToken, name }, deps = {}) {
+  const fetchFn = deps.fetchFn || (typeof fetch === "function" ? fetch : null);
+  const gasUrl = deps.gasUrl ?? (isLocalEnvironment() ? "" : DEFAULT_GAS_BACKEND_URL);
+  if (!fetchFn || !gasUrl) {
+    return { ok: false, skipped: true };
+  }
+
+  try {
+    const resp = await fetchFn(gasUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify({ action, requestId, idToken, name })
+    });
+    const text = await resp.text().catch(() => "");
+    let data = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch (_) {}
+
+    const ok = Boolean(resp.ok && !data.error && data.success !== false && data.rateLimited !== true && data.notificationSent !== false);
+    return { ok, data };
+  } catch (err) {
+    console.warn("[Auth] Access request email dispatch failed:", err);
+    return { ok: false, error: err };
+  }
+}
+
+export async function loginWithGoogle(deps = {}) {
   if (isAccessRequestInFlight()) {
     throw new Error("תהליך בקשת גישה פעיל כרגע. אנא המתן לסיומו.");
   }
@@ -363,7 +492,7 @@ export async function loginWithGoogle() {
   const emulatorActive = isLocal ? await probeEmulator() : false;
 
   // FAIL-CLOSED SAFEGUARD for localhost:
-  if (isLocal && (!emulatorActive || (typeof window !== "undefined" && window.__ISOLATED_DEV_MODE__))) {
+  if (!deps.auth && isLocal && (!emulatorActive || (typeof window !== "undefined" && window.__ISOLATED_DEV_MODE__))) {
     const sessionStore = getSessionStorageSafe();
     if (sessionStore) {
       sessionStore.setItem(LOCAL_DEV_AUTH_STORAGE_KEY, "true");
@@ -372,29 +501,14 @@ export async function loginWithGoogle() {
     return LOCAL_DEV_ADMIN_USER;
   }
 
-  const auth = await getFirebaseAuth();
-  const { GoogleAuthProvider, signInWithPopup, signOut } = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
+  const { auth, signOut, user } = await signInWithGooglePopupSyncAware(deps);
 
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: "select_account" });
-
-  let result;
-  try {
-    result = await signInWithPopup(auth, provider);
-  } catch (error) {
-    const translated = new Error(translateAuthError(error));
-    translated.code = error?.code;
-    translated.originalError = error;
-    throw translated;
-  }
-
-  const user = result.user;
   if (!user || !user.email || user.emailVerified !== true) {
     await signOut(auth);
     throw new Error("לא התקבלו פרטי משתמש מאומתים מ-Google.");
   }
 
-  const authz = await checkUserAuthorization(user);
+  const authz = await checkUserAuthorization(user, deps);
   if (!authz.authorized) {
     await signOut(auth);
     throw buildUnauthorizedError(user.email, authz.requestStatus);
@@ -423,7 +537,7 @@ export async function loginWithEmailPassword(email, password) {
   }
 
   const auth = await getFirebaseAuth();
-  const { signInWithEmailAndPassword, signOut } = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
+  const { signInWithEmailAndPassword, signOut } = firebaseAuthModule || await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
 
   const result = await signInWithEmailAndPassword(auth, email.trim(), password);
   const user = result.user;
@@ -443,9 +557,12 @@ export async function loginWithEmailPassword(email, password) {
 }
 
 /**
- * Submits an access request for an unauthorized Google user.
- * Protected against race conditions with onAdminAuthStateChanged and prevents duplicates.
- * Never grants access automatically and always signs out the transient Auth session.
+ * Submits or reopens an access request for a verified Google user under req_<sha256(email)>.
+ * - Pre-warmed popup avoids losing browser user gesture.
+ * - Protected against race conditions with onAdminAuthStateChanged.
+ * - Reopens previously rejected requests without duplicating records.
+ * - Retries failed email notifications without creating duplicate requests or bumping reopenCount.
+ * - Never grants access automatically and always signs out the transient Auth session.
  */
 export async function requestAccessWithGoogle(deps = {}) {
   const isLocal = isLocalEnvironment();
@@ -456,31 +573,16 @@ export async function requestAccessWithGoogle(deps = {}) {
   }
 
   accessRequestDepth += 1;
-  let auth = deps.auth || null;
-  let signOutFn = deps.signOut || null;
+  let activeAuth = deps.auth || authInstance || null;
+  let signOutFn = deps.signOut || deps.authModule?.signOut || firebaseAuthModule?.signOut || null;
 
   try {
-    if (!auth) {
-      auth = await getFirebaseAuth();
-    }
-    const authModule = deps.authModule || await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
-    signOutFn = signOutFn || authModule.signOut;
-
     let user = deps.user || null;
     if (!user) {
-      const { GoogleAuthProvider, signInWithPopup } = authModule;
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: "select_account" });
-      let result;
-      try {
-        result = await signInWithPopup(auth, provider);
-      } catch (error) {
-        const translated = new Error(translateAuthError(error));
-        translated.code = error?.code;
-        translated.originalError = error;
-        throw translated;
-      }
-      user = result?.user || null;
+      const popupRes = await signInWithGooglePopupSyncAware(deps);
+      activeAuth = popupRes.auth;
+      signOutFn = popupRes.signOut;
+      user = popupRes.user;
     }
 
     if (!user || !user.email || user.emailVerified !== true) {
@@ -488,8 +590,11 @@ export async function requestAccessWithGoogle(deps = {}) {
     }
 
     const emailLower = normalizeEmail(user.email);
-    const db = deps.db || await getAuthFirestore();
-    const firestoreModule = deps.firestoreModule || await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-firestore.js");
+    const idToken = deps.idToken || (typeof user.getIdToken === "function" ? await user.getIdToken(true) : "");
+    const firestoreCtx = (deps.db && deps.firestoreModule)
+      ? { db: deps.db, firestoreModule: deps.firestoreModule }
+      : await getAuthFirestore();
+    const { db, firestoreModule } = firestoreCtx;
     const { doc, getDoc, setDoc, serverTimestamp } = firestoreModule;
 
     if (isBootstrapAdminEmail(emailLower)) {
@@ -500,15 +605,17 @@ export async function requestAccessWithGoogle(deps = {}) {
       };
     }
 
-    const requestRef = doc(db, "accessRequests", emailLower);
-    const [allowSnap, existingSnap] = await Promise.all([
+    const requestId = await computeRequestId(emailLower);
+    const requestRef = doc(db, "accessRequests", requestId);
+    const [allowSnap, hashedSnap, emailSnap] = await Promise.all([
       getDoc(doc(db, "allowedUsers", emailLower)),
-      getDoc(requestRef)
+      getDoc(requestRef),
+      getDoc(doc(db, "accessRequests", emailLower))
     ]);
 
     const allowExists = allowSnap.exists();
     const allowApproved = allowExists && allowSnap.data()?.approved === true;
-    const existingStatus = existingSnap.exists() ? (existingSnap.data()?.status || "pending") : "none";
+    const emailReqStatus = emailSnap.exists() ? (emailSnap.data()?.status || "pending") : "none";
 
     if (allowExists && !allowApproved) {
       return {
@@ -518,15 +625,27 @@ export async function requestAccessWithGoogle(deps = {}) {
       };
     }
 
-    if (existingStatus === "rejected" || existingStatus === "revoked") {
+    if (emailReqStatus === "revoked") {
       return {
         status: "rejected",
         email: user.email,
-        message: `בקשת הגישה עבור ${user.email} נדחתה או בוטלה.`
+        message: `הרשאת הגישה עבור ${user.email} בוטלה.`
       };
     }
 
-    if (allowApproved || existingStatus === "approved" || isLegacyApprovedEmail(emailLower)) {
+    const existingSnap = hashedSnap.exists() ? hashedSnap : null;
+    const existingData = existingSnap ? (existingSnap.data() || {}) : null;
+    const existingStatus = existingData ? (existingData.status || "pending") : "none";
+
+    if (existingStatus === "revoked") {
+      return {
+        status: "rejected",
+        email: user.email,
+        message: `הרשאת הגישה עבור ${user.email} בוטלה.`
+      };
+    }
+
+    if (allowApproved || existingStatus === "approved" || emailReqStatus === "approved" || isLegacyApprovedEmail(emailLower)) {
       return {
         status: "already_authorized",
         email: user.email,
@@ -534,34 +653,122 @@ export async function requestAccessWithGoogle(deps = {}) {
       };
     }
 
-    if (existingSnap.exists()) {
+    const displayName = (typeof user.displayName === "string" && user.displayName.trim())
+      ? user.displayName.trim().slice(0, 80)
+      : ((existingData?.name && String(existingData.name).trim()) || emailLower);
+
+    // Case A: Request already exists as 'pending'
+    if (existingStatus === "pending") {
+      if (existingData?.notificationSent === true) {
+        return {
+          status: "duplicate_pending",
+          requestId,
+          email: user.email,
+          message: `כבר נשלחה בקשת גישה עבור ${user.email} והיא ממתינה לאישור.`
+        };
+      }
+
+      // Retry failed email notification WITHOUT creating a duplicate request or changing reopenCount
+      const retryNotify = await dispatchAccessRequestNotification(
+        { action: "notify", requestId, idToken, name: displayName },
+        deps
+      );
+      if (retryNotify.ok) {
+        return {
+          status: "notification_retried",
+          requestId,
+          email: user.email,
+          message: `בקשת הגישה עבור ${user.email} כבר קיימת במערכת, והתראת המייל למנהל נשלחה כעת מחדש.`
+        };
+      }
       return {
-        status: "duplicate_pending",
+        status: "submitted_notification_pending",
+        requestId,
         email: user.email,
-        message: `כבר נשלחה בקשת גישה עבור ${user.email} והיא ממתינה לאישור.`
+        message: `בקשת הגישה עבור ${user.email} שמורה במערכת, אך שליחת ההתראה במייל נכשלה זמנית. ניתן ללחוץ שוב כדי לנסות לשלוח התראה.`
       };
     }
 
+    // Case B: Previously 'rejected' request -> reopen back to 'pending' (never auto-approve)
+    if (existingStatus === "rejected") {
+      const prevCount = Number.isInteger(existingData?.reopenCount) ? existingData.reopenCount : 0;
+      const nowServerTs = serverTimestamp();
+      await setDoc(requestRef, {
+        uid: user.uid,
+        name: displayName,
+        displayName,
+        email: user.email.trim(),
+        emailLower,
+        status: "pending",
+        notificationSent: false,
+        reopenCount: prevCount + 1,
+        createdAt: existingData?.createdAt || nowServerTs,
+        requestedAt: nowServerTs,
+        reopenedAt: nowServerTs
+      });
+
+      const notifyRes = await dispatchAccessRequestNotification(
+        { action: "notify", requestId, idToken, name: displayName },
+        deps
+      );
+      if (notifyRes.ok) {
+        return {
+          status: "reopened",
+          requestId,
+          email: user.email,
+          message: `בקשת הגישה עבור ${user.email} הוגשה מחדש בהצלחה וממתינה לאישור מנהל.`
+        };
+      }
+      return {
+        status: "submitted_notification_pending",
+        requestId,
+        email: user.email,
+        message: `בקשת הגישה עבור ${user.email} הוגשה מחדש ונשמרה, אך שליחת התראת המייל למנהל נכשלה זמנית. ניתן לנסות שוב.`
+      };
+    }
+
+    // Case C: Brand new request -> create pending doc under req_<sha256(emailLower)>
+    const nowServerTs = serverTimestamp();
     try {
       await setDoc(requestRef, {
         uid: user.uid,
+        name: displayName,
+        displayName,
         email: user.email.trim(),
         emailLower,
-        displayName: typeof user.displayName === "string" ? user.displayName.trim() : "",
         status: "pending",
-        requestedAt: serverTimestamp()
+        notificationSent: false,
+        reopenCount: 0,
+        createdAt: nowServerTs,
+        requestedAt: nowServerTs
       });
     } catch (writeErr) {
       const code = writeErr?.code || "";
       if (code === "permission-denied" || code === "already-exists") {
         const retrySnap = await getDoc(requestRef).catch(() => null);
         if (retrySnap && retrySnap.exists()) {
-          const retryStatus = retrySnap.data()?.status || "pending";
+          const retryData = retrySnap.data() || {};
+          const retryStatus = retryData.status || "pending";
+          if (retryStatus === "pending" && retryData.notificationSent !== true) {
+            const retryNotify = await dispatchAccessRequestNotification(
+              { action: "notify", requestId, idToken, name: displayName },
+              deps
+            );
+            return {
+              status: retryNotify.ok ? "notification_retried" : "submitted_notification_pending",
+              requestId,
+              email: user.email,
+              message: retryNotify.ok
+                ? `בקשת הגישה עבור ${user.email} כבר קיימת במערכת, והתראת המייל למנהל נשלחה כעת מחדש.`
+                : `בקשת הגישה עבור ${user.email} שמורה במערכת, אך שליחת התראת המייל נכשלה זמנית.`
+            };
+          }
           return {
-            status: retryStatus === "rejected" ? "rejected" : "duplicate_pending",
+            status: (retryStatus === "rejected" || retryStatus === "revoked") ? "rejected" : "duplicate_pending",
+            requestId,
             email: user.email,
-            message: retryStatus === "rejected"
-              ? `בקשת הגישה עבור ${user.email} נדחתה בעבר.`
+            message: (retryStatus === "rejected" || retryStatus === "revoked")
+              ? `הרשאת הגישה עבור ${user.email} נדחתה או בוטלה.`
               : `כבר נשלחה בקשת גישה עבור ${user.email} והיא ממתינה לאישור.`
           };
         }
@@ -569,15 +776,28 @@ export async function requestAccessWithGoogle(deps = {}) {
       throw writeErr;
     }
 
+    const notifyRes = await dispatchAccessRequestNotification(
+      { action: "notify", requestId, idToken, name: displayName },
+      deps
+    );
+    if (notifyRes.ok) {
+      return {
+        status: "submitted",
+        requestId,
+        email: user.email,
+        message: `בקשת הגישה עבור ${user.email} נשלחה בהצלחה וממתינה לאישור מנהל.`
+      };
+    }
     return {
-      status: "submitted",
+      status: "submitted_notification_pending",
+      requestId,
       email: user.email,
-      message: `בקשת הגישה עבור ${user.email} נשלחה בהצלחה וממתינה לאישור מנהל.`
+      message: `בקשת הגישה עבור ${user.email} נשמרה במערכת, אך שליחת התראת המייל למנהל נכשלה זמנית. ניתן ללחוץ שוב כדי לנסות לשלוח התראה.`
     };
   } finally {
     try {
-      if (auth && signOutFn) {
-        await signOutFn(auth);
+      if (activeAuth && signOutFn) {
+        await signOutFn(activeAuth);
       }
     } catch (signOutErr) {
       console.warn("[Auth] Failed to sign out after access request:", signOutErr);
@@ -604,7 +824,7 @@ export async function logoutAdmin() {
   }
 
   const auth = await getFirebaseAuth();
-  const { signOut } = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
+  const { signOut } = firebaseAuthModule || await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
   await signOut(auth);
 }
 
@@ -665,7 +885,7 @@ export function onAdminAuthStateChanged(callback) {
       if (emulatorActive && typeof window !== "undefined" && !window.__ISOLATED_DEV_MODE__) {
         try {
           const auth = await getFirebaseAuth();
-          const { onAuthStateChanged, signOut } = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
+          const { onAuthStateChanged, signOut } = firebaseAuthModule || await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
           emulatorUnsubscribe = attachFirebaseAuthListener(auth, onAuthStateChanged, signOut, callback);
         } catch (e) {
           console.warn("[Auth] Emulator auth listener notice:", e);
@@ -679,10 +899,11 @@ export function onAdminAuthStateChanged(callback) {
     };
   }
 
-  // Production path
+  // Production path: preload auth & firestore eagerly so popups open synchronously on click
   let unsubscribeFn = () => {};
-  getFirebaseAuth().then(async auth => {
-    const { onAuthStateChanged, signOut } = await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
+  preloadFirebaseAuth().then(async auth => {
+    if (!auth) return;
+    const { onAuthStateChanged, signOut } = firebaseAuthModule || await import("https://www.gstatic.com/firebasejs/12.16.0/firebase-auth.js");
     unsubscribeFn = attachFirebaseAuthListener(auth, onAuthStateChanged, signOut, callback);
   }).catch(err => {
     console.error("[Auth] Error setting up auth state listener:", err);
