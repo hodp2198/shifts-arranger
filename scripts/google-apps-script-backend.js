@@ -27,7 +27,8 @@ const CONFIG = {
   PROJECT_ID: 'shift-arranger',
   ADMIN_EMAIL: 'galp3er@gmail.com',
   MAX_NOTIFICATIONS_PER_HOUR: 20,
-  PER_REQUEST_COOLDOWN_SECONDS: 120
+  PER_REQUEST_COOLDOWN_SECONDS: 120,
+  REJECT_COOLDOWN_MS: 24 * 60 * 60 * 1000
 };
 
 /**
@@ -129,6 +130,30 @@ function recordNotificationSent(throttleInfo) {
   cache.put(throttleInfo.cooldownKey, '1', CONFIG.PER_REQUEST_COOLDOWN_SECONDS);
 }
 
+function getRejectionTimestampMs(fields) {
+  const tsStr =
+    (fields.processedAt && fields.processedAt.timestampValue) ||
+    (fields.reopenedAt && fields.reopenedAt.timestampValue) ||
+    (fields.requestedAt && fields.requestedAt.timestampValue) ||
+    (fields.createdAt && fields.createdAt.timestampValue) ||
+    '';
+  if (!tsStr) return null;
+  const ms = Date.parse(tsStr);
+  return isNaN(ms) ? null : ms;
+}
+
+function withScriptLock(fn) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return jsonResponse({ error: 'Busy: concurrent access request in progress, please retry shortly', rateLimited: true }, 429);
+  }
+  try {
+    return fn();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 // =========================================================================
 // 1. NOTIFICATION HANDLER (Verified Requester Only)
 // =========================================================================
@@ -136,55 +161,57 @@ function handleNotify(payload) {
   const auth = requireVerifiedRequester(payload);
   if (auth.error) return auth.error;
 
-  const doc = getFirestoreDoc(auth.requestId);
-  if (!doc) {
-    return jsonResponse({ error: 'Request document not found in Firestore' }, 404);
-  }
+  return withScriptLock(function () {
+    const doc = getFirestoreDoc(auth.requestId);
+    if (!doc) {
+      return jsonResponse({ error: 'Request document not found in Firestore' }, 404);
+    }
 
-  const fields = doc.fields || {};
-  const status = fields.status ? fields.status.stringValue : '';
-  const email = (fields.email ? fields.email.stringValue : '').trim().toLowerCase();
-  const name = (fields.name && fields.name.stringValue)
-    || (fields.displayName && fields.displayName.stringValue)
-    || auth.callerEmail;
-  const notificationSent = fields.notificationSent ? fields.notificationSent.booleanValue : false;
-  const reopenCount = fields.reopenCount ? parseInt(fields.reopenCount.integerValue || '0', 10) : 0;
+    const fields = doc.fields || {};
+    const status = fields.status ? fields.status.stringValue : '';
+    const email = (fields.email ? fields.email.stringValue : '').trim().toLowerCase();
+    const name = (fields.name && fields.name.stringValue)
+      || (fields.displayName && fields.displayName.stringValue)
+      || auth.callerEmail;
+    const notificationSent = fields.notificationSent ? fields.notificationSent.booleanValue : false;
+    const reopenCount = fields.reopenCount ? parseInt(fields.reopenCount.integerValue || '0', 10) : 0;
 
-  if (email !== auth.callerEmail) {
-    return jsonResponse({ error: 'Forbidden: Document email mismatch' }, 403);
-  }
-  if (status !== 'pending') {
-    return jsonResponse({ error: 'Request is not in pending status' }, 400);
-  }
-  if (notificationSent) {
-    return jsonResponse({ success: true, alreadyNotified: true });
-  }
+    if (email !== auth.callerEmail) {
+      return jsonResponse({ error: 'Forbidden: Document email mismatch' }, 403);
+    }
+    if (status !== 'pending') {
+      return jsonResponse({ error: 'Request is not in pending status' }, 400);
+    }
+    if (notificationSent) {
+      return jsonResponse({ success: true, alreadyNotified: true });
+    }
 
-  const throttle = isNotificationThrottled(auth.requestId);
-  if (throttle.throttled) {
-    return jsonResponse({ success: true, rateLimited: true, notificationSent: false });
-  }
+    const throttle = isNotificationThrottled(auth.requestId);
+    if (throttle.throttled) {
+      return jsonResponse({ success: true, rateLimited: true, notificationSent: false });
+    }
 
-  const adminEmail = getScriptProp('ADMIN_EMAIL', CONFIG.ADMIN_EMAIL);
-  const isReopened = reopenCount > 0;
-  const subject = isReopened
-    ? `בקשת גישה מחודשת למערכת סידור המשמרות: ${name}`
-    : `בקשת גישה חדשה למערכת סידור המשמרות: ${name}`;
-  const htmlBody = buildAdminNotificationHtml({ name, email: auth.callerEmail, isReopened });
+    const adminEmail = getScriptProp('ADMIN_EMAIL', CONFIG.ADMIN_EMAIL);
+    const isReopened = reopenCount > 0;
+    const subject = isReopened
+      ? `בקשת גישה מחודשת למערכת סידור המשמרות: ${name}`
+      : `בקשת גישה חדשה למערכת סידור המשמרות: ${name}`;
+    const htmlBody = buildAdminNotificationHtml({ name, email: auth.callerEmail, isReopened });
 
-  MailApp.sendEmail({
-    to: adminEmail,
-    subject: subject,
-    htmlBody: htmlBody
+    MailApp.sendEmail({
+      to: adminEmail,
+      subject: subject,
+      htmlBody: htmlBody
+    });
+
+    // Mark notificationSent=true ONLY after MailApp.sendEmail succeeds
+    updateFirestoreDoc(auth.requestId, {
+      notificationSent: { booleanValue: true }
+    }, ['notificationSent']);
+    recordNotificationSent(throttle);
+
+    return jsonResponse({ success: true, notificationSent: true, message: 'Notification sent successfully' });
   });
-
-  // Mark notificationSent=true ONLY after MailApp.sendEmail succeeds
-  updateFirestoreDoc(auth.requestId, {
-    notificationSent: { booleanValue: true }
-  }, ['notificationSent']);
-  recordNotificationSent(throttle);
-
-  return jsonResponse({ success: true, notificationSent: true, message: 'Notification sent successfully' });
 }
 
 // =========================================================================
@@ -194,97 +221,110 @@ function handleRetryAccessRequest(payload) {
   const auth = requireVerifiedRequester(payload);
   if (auth.error) return auth.error;
 
-  const doc = getFirestoreDoc(auth.requestId);
-  if (!doc) {
-    return jsonResponse({ error: 'Request document not found in Firestore' }, 404);
-  }
-
-  const fields = doc.fields || {};
-  const currentStatus = fields.status ? fields.status.stringValue : '';
-  const canonicalEmail = (fields.email ? fields.email.stringValue : '').trim().toLowerCase();
-  const canonicalName = (fields.name && fields.name.stringValue)
-    || (fields.displayName && fields.displayName.stringValue)
-    || auth.callerEmail;
-  const currentReopenCount = fields.reopenCount ? parseInt(fields.reopenCount.integerValue || '0', 10) : 0;
-
-  if (canonicalEmail !== auth.callerEmail) {
-    return jsonResponse({ error: 'Forbidden: Document email mismatch' }, 403);
-  }
-
-  if (currentStatus === 'pending') {
-    const alreadyNotified = fields.notificationSent ? fields.notificationSent.booleanValue : false;
-    if (!alreadyNotified) {
-      return handleNotify(payload);
+  return withScriptLock(function () {
+    const doc = getFirestoreDoc(auth.requestId);
+    if (!doc) {
+      return jsonResponse({ error: 'Request document not found in Firestore' }, 404);
     }
-    return jsonResponse({
-      success: false,
-      alreadyPending: true,
-      message: 'בקשת גישה כבר קיימת עבור כתובת זו וממתינה לאישור המנהל.'
-    });
-  }
 
-  if (currentStatus === 'approved') {
-    return jsonResponse({
-      success: false,
-      alreadyApproved: true,
-      message: 'החשבון כבר מורשה במערכת. באפשרותך להתחבר ישירות באמצעות Google.'
-    });
-  }
+    const fields = doc.fields || {};
+    const currentStatus = fields.status ? fields.status.stringValue : '';
+    const canonicalEmail = (fields.email ? fields.email.stringValue : '').trim().toLowerCase();
+    const canonicalName = (fields.name && fields.name.stringValue)
+      || (fields.displayName && fields.displayName.stringValue)
+      || auth.callerEmail;
+    const currentReopenCount = fields.reopenCount ? parseInt(fields.reopenCount.integerValue || '0', 10) : 0;
 
-  if (currentStatus !== 'rejected') {
-    return jsonResponse({
-      error: 'Forbidden: Request cannot be reopened from status ' + currentStatus
-    }, 403);
-  }
+    if (canonicalEmail !== auth.callerEmail) {
+      return jsonResponse({ error: 'Forbidden: Document email mismatch' }, 403);
+    }
 
-  const clientProvidedName = (payload.name && typeof payload.name === 'string') ? payload.name.trim().slice(0, 80) : '';
-  const finalName = clientProvidedName || canonicalName;
-  const nowIso = new Date().toISOString();
-  const newReopenCount = currentReopenCount + 1;
+    if (currentStatus === 'pending') {
+      const alreadyNotified = fields.notificationSent ? fields.notificationSent.booleanValue : false;
+      if (!alreadyNotified) {
+        return handleNotify(payload);
+      }
+      return jsonResponse({
+        success: false,
+        alreadyPending: true,
+        message: 'בקשת גישה כבר קיימת עבור כתובת זו וממתינה לאישור המנהל.'
+      });
+    }
 
-  // Transition rejected -> pending with notificationSent=false FIRST so failed emails remain retryable
-  updateFirestoreDoc(auth.requestId, {
-    status: { stringValue: 'pending' },
-    name: { stringValue: finalName },
-    displayName: { stringValue: finalName },
-    reopenedAt: { timestampValue: nowIso },
-    requestedAt: { timestampValue: nowIso },
-    reopenCount: { integerValue: String(newReopenCount) },
-    notificationSent: { booleanValue: false }
-  }, [
-    'status',
-    'name',
-    'displayName',
-    'reopenedAt',
-    'requestedAt',
-    'reopenCount',
-    'notificationSent',
-    'processedAt',
-    'processedBy',
-    'reason'
-  ]);
+    if (currentStatus === 'approved') {
+      return jsonResponse({
+        success: false,
+        alreadyApproved: true,
+        message: 'החשבון כבר מורשה במערכת. באפשרותך להתחבר ישירות באמצעות Google.'
+      });
+    }
 
-  const throttle = isNotificationThrottled(auth.requestId);
-  if (throttle.throttled) {
-    return jsonResponse({ success: true, reopened: true, notificationSent: false, rateLimited: true });
-  }
+    if (currentStatus !== 'rejected') {
+      return jsonResponse({
+        error: 'Forbidden: Request cannot be reopened from status ' + currentStatus
+      }, 403);
+    }
 
-  try {
-    const adminEmail = getScriptProp('ADMIN_EMAIL', CONFIG.ADMIN_EMAIL);
-    MailApp.sendEmail({
-      to: adminEmail,
-      subject: `בקשת גישה מחודשת למערכת סידור המשמרות: ${finalName}`,
-      htmlBody: buildAdminNotificationHtml({ name: finalName, email: canonicalEmail, isReopened: true })
-    });
+    const rejectionMs = getRejectionTimestampMs(fields);
+    const nowMs = Date.now();
+    if (!rejectionMs || (nowMs - rejectionMs) < CONFIG.REJECT_COOLDOWN_MS) {
+      const retryAfterMs = rejectionMs ? Math.max(0, CONFIG.REJECT_COOLDOWN_MS - (nowMs - rejectionMs)) : CONFIG.REJECT_COOLDOWN_MS;
+      return jsonResponse({
+        error: 'Cooldown active: access request cannot be resubmitted within 24 hours of rejection',
+        cooldownActive: true,
+        retryAfterMs: retryAfterMs
+      }, 429);
+    }
+
+    const clientProvidedName = (payload.name && typeof payload.name === 'string') ? payload.name.trim().slice(0, 80) : '';
+    const finalName = clientProvidedName || canonicalName;
+    const nowIso = new Date().toISOString();
+    const newReopenCount = currentReopenCount + 1;
+
+    // Transition rejected -> pending with notificationSent=false FIRST so failed emails remain retryable
     updateFirestoreDoc(auth.requestId, {
-      notificationSent: { booleanValue: true }
-    }, ['notificationSent']);
-    recordNotificationSent(throttle);
-    return jsonResponse({ success: true, reopened: true, notificationSent: true, message: 'בקשת הגישה נשלחה לאישור המנהל.' });
-  } catch (mailErr) {
-    console.error('[handleRetryAccessRequest] MailApp.sendEmail failed:', mailErr.message);
-    return jsonResponse({ success: true, reopened: true, notificationSent: false, message: 'הבקשה נפתחה מחדש, אך שליחת המייל נכשלה זמנית.' });
-  }
+      status: { stringValue: 'pending' },
+      name: { stringValue: finalName },
+      displayName: { stringValue: finalName },
+      reopenedAt: { timestampValue: nowIso },
+      requestedAt: { timestampValue: nowIso },
+      reopenCount: { integerValue: String(newReopenCount) },
+      notificationSent: { booleanValue: false }
+    }, [
+      'status',
+      'name',
+      'displayName',
+      'reopenedAt',
+      'requestedAt',
+      'reopenCount',
+      'notificationSent',
+      'processedAt',
+      'processedBy',
+      'reason'
+    ]);
+
+    const throttle = isNotificationThrottled(auth.requestId);
+    if (throttle.throttled) {
+      return jsonResponse({ success: true, reopened: true, notificationSent: false, rateLimited: true });
+    }
+
+    try {
+      const adminEmail = getScriptProp('ADMIN_EMAIL', CONFIG.ADMIN_EMAIL);
+      MailApp.sendEmail({
+        to: adminEmail,
+        subject: `בקשת גישה מחודשת למערכת סידור המשמרות: ${finalName}`,
+        htmlBody: buildAdminNotificationHtml({ name: finalName, email: canonicalEmail, isReopened: true })
+      });
+      updateFirestoreDoc(auth.requestId, {
+        notificationSent: { booleanValue: true }
+      }, ['notificationSent']);
+      recordNotificationSent(throttle);
+      return jsonResponse({ success: true, reopened: true, notificationSent: true, message: 'בקשת הגישה נשלחה לאישור המנהל.' });
+    } catch (mailErr) {
+      console.error('[handleRetryAccessRequest] MailApp.sendEmail failed:', mailErr.message);
+      return jsonResponse({ success: true, reopened: true, notificationSent: false, message: 'הבקשה נפתחה מחדש, אך שליחת המייל נכשלה זמנית.' });
+    }
+  });
 }
 
 function buildAdminNotificationHtml({ name, email, isReopened }) {

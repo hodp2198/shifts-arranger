@@ -18,6 +18,18 @@ service cloud.firestore {
       return 'req_' + hashing.sha256(emailLower.toUtf8()).toHexString().lower();
     }
 
+    function rejectionTimestamp(data) {
+      return ('processedAt' in data && data.processedAt is timestamp)
+        ? data.processedAt
+        : (('reopenedAt' in data && data.reopenedAt is timestamp)
+            ? data.reopenedAt
+            : (('requestedAt' in data && data.requestedAt is timestamp)
+                ? data.requestedAt
+                : (('createdAt' in data && data.createdAt is timestamp)
+                    ? data.createdAt
+                    : null)));
+    }
+
     function isBootstrapAdmin() {
       return hasVerifiedEmail()
         && normalizedEmail() in ['galp3er@gmail.com'];
@@ -104,7 +116,8 @@ service cloud.firestore {
             && request.resource.data.createdAt == request.time
             && request.resource.data.requestedAt == request.time);
 
-      // Verified Google users may resubmit ONLY their own previously 'rejected' request back to 'pending'.
+      // Verified Google users may resubmit ONLY their own previously 'rejected' request back to 'pending'
+      // after at least 24 hours have elapsed since rejection.
       // 'revoked', 'pending', and 'approved' statuses cannot be changed by non-admins.
       allow update: if isBootstrapAdmin()
         || (hasVerifiedEmail()
@@ -112,6 +125,8 @@ service cloud.firestore {
             && resource.data.status == 'rejected'
             && resource.data.email is string
             && resource.data.email.lower() == normalizedEmail()
+            && rejectionTimestamp(resource.data) is timestamp
+            && request.time >= rejectionTimestamp(resource.data) + duration.value(24, 'h')
             && request.resource.data.keys().hasOnly([
               'uid',
               'name',
@@ -134,7 +149,11 @@ service cloud.firestore {
             && request.resource.data.status == 'pending'
             && request.resource.data.notificationSent == false
             && request.resource.data.reopenedAt == request.time
-            && request.resource.data.createdAt == resource.data.createdAt
+            && request.resource.data.requestedAt == request.time
+            && (
+              (!('createdAt' in resource.data) && request.resource.data.createdAt == request.time)
+              || ('createdAt' in resource.data && request.resource.data.createdAt == resource.data.createdAt)
+            )
             && (
               (!('reopenCount' in resource.data) && request.resource.data.reopenCount == 1)
               || (resource.data.reopenCount is int && request.resource.data.reopenCount == resource.data.reopenCount + 1)

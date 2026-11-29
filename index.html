@@ -5145,11 +5145,11 @@
         requestAccessBtn._hasRequestListener = true;
         requestAccessBtn.addEventListener("click", async () => {
           clearError();
-          clearRequestStatus();
+          showRequestStatus("מאמת מול Google ושולח בקשת גישה...", "info");
           setAuthControlsDisabled(true, false);
           try {
             const result = await window.authService.requestAccessWithGoogle();
-            if (result.status === "rejected") {
+            if (result.status === "rejected" || result.status === "rejected_cooldown") {
               showError(result.message);
             } else if (result.status === "submitted" || result.status === "reopened" || result.status === "notification_retried") {
               showRequestStatus(result.message, "success");
@@ -5157,6 +5157,7 @@
               showRequestStatus(result.message, "info");
             }
           } catch (err) {
+            clearRequestStatus();
             showError(err.message || "שגיאה בשליחת בקשת הגישה.");
           } finally {
             setAuthControlsDisabled(false, false);

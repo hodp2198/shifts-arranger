@@ -15,11 +15,13 @@ let isAuthEmulatorConnected = false;
 let isFirestoreEmulatorConnected = false;
 let legacyMigrationPromise = null;
 let accessRequestDepth = 0;
+let inFlightAccessRequestPromise = null;
 let authEvaluationSeq = 0;
 const localAuthListeners = new Set();
 
 const LOCAL_DEV_AUTH_STORAGE_KEY = "isolated_dev_auth_logged_in";
 const FIREBASE_LEGACY_DB_NAME = "firebaseLocalStorageDb";
+export const REJECTION_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export const DEFAULT_GAS_BACKEND_URL =
   "https://script.google.com/macros/s/AKfycbxT1w9cSUVkRKNS7KeQEZJB9yUXXh3LWchwN5nrqwl4Z8fIeKcS4cUWX7sDX3l9bh0k/exec";
@@ -436,9 +438,50 @@ export function translateAuthError(error) {
       return "חלון ההתחברות של Google נסגר לפני השלמת התהליך.";
     case "auth/popup-blocked":
       return "הדפדפן חסם את החלון הקופץ. אנא אשר פתיחת חלונות קופצים ונסה שוב.";
+    case "auth/admin-restricted-operation":
+      return "הרשמת משתמשים חדשים חסומה בהגדרות Firebase Authentication.";
     default:
       return error.message || "שגיאה בהתחברות למערכת.";
   }
+}
+
+export function parseFirestoreTimestampMs(value) {
+  if (!value) return null;
+  if (typeof value.toMillis === "function") {
+    const ms = value.toMillis();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value.seconds === "number") {
+    return value.seconds * 1000 + Math.floor((value.nanoseconds || 0) / 1e6);
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === "string") {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  return null;
+}
+
+function getRejectionTimestampMs(data) {
+  if (!data || typeof data !== "object") return null;
+  return (
+    parseFirestoreTimestampMs(data.processedAt) ??
+    parseFirestoreTimestampMs(data.reopenedAt) ??
+    parseFirestoreTimestampMs(data.requestedAt) ??
+    parseFirestoreTimestampMs(data.createdAt)
+  );
+}
+
+function formatCooldownRemainingHebrew(remainingMs) {
+  const hours = Math.max(1, Math.ceil(remainingMs / (60 * 60 * 1000)));
+  if (hours === 1) return "כ-שעה אחת";
+  return `כ-${hours} שעות`;
 }
 
 function buildUnauthorizedError(email, requestStatus) {
@@ -572,140 +615,242 @@ export async function requestAccessWithGoogle(deps = {}) {
     throw new Error("הגשת בקשת גישה באמצעות Google אינה זמינה במצב פיתוח מבודד (ללא אימולטור).");
   }
 
-  accessRequestDepth += 1;
-  let activeAuth = deps.auth || authInstance || null;
-  let signOutFn = deps.signOut || deps.authModule?.signOut || firebaseAuthModule?.signOut || null;
+  // Deduplicate concurrent requests triggered by rapid clicks before the first settles.
+  if (inFlightAccessRequestPromise && !deps.allowConcurrentTest) {
+    return inFlightAccessRequestPromise;
+  }
 
-  try {
-    let user = deps.user || null;
-    if (!user) {
-      const popupRes = await signInWithGooglePopupSyncAware(deps);
-      activeAuth = popupRes.auth;
-      signOutFn = popupRes.signOut;
-      user = popupRes.user;
-    }
+  const runPromise = (async () => {
+    accessRequestDepth += 1;
+    let activeAuth = deps.auth || authInstance || null;
+    let signOutFn = deps.signOut || deps.authModule?.signOut || firebaseAuthModule?.signOut || null;
 
-    if (!user || !user.email || user.emailVerified !== true) {
-      throw new Error("לא התקבלו פרטי משתמש מאומתים מ-Google.");
-    }
+    try {
+      let user = deps.user || null;
+      if (!user) {
+        const popupRes = await signInWithGooglePopupSyncAware(deps);
+        activeAuth = popupRes.auth;
+        signOutFn = popupRes.signOut;
+        user = popupRes.user;
+      }
 
-    const emailLower = normalizeEmail(user.email);
-    const idToken = deps.idToken || (typeof user.getIdToken === "function" ? await user.getIdToken(true) : "");
-    const firestoreCtx = (deps.db && deps.firestoreModule)
-      ? { db: deps.db, firestoreModule: deps.firestoreModule }
-      : await getAuthFirestore();
-    const { db, firestoreModule } = firestoreCtx;
-    const { doc, getDoc, setDoc, serverTimestamp } = firestoreModule;
+      if (!user || !user.email || user.emailVerified !== true) {
+        throw new Error("לא התקבלו פרטי משתמש מאומתים מ-Google.");
+      }
 
-    if (isBootstrapAdminEmail(emailLower)) {
-      return {
-        status: "already_authorized",
-        email: user.email,
-        message: "לחשבון זה כבר קיימת הרשאת מנהל במערכת. ניתן להתחבר כרגיל."
-      };
-    }
+      const emailLower = normalizeEmail(user.email);
+      const idToken = deps.idToken || (typeof user.getIdToken === "function" ? await user.getIdToken(true) : "");
+      const firestoreCtx = (deps.db && deps.firestoreModule)
+        ? { db: deps.db, firestoreModule: deps.firestoreModule }
+        : await getAuthFirestore();
+      const { db, firestoreModule } = firestoreCtx;
+      const { doc, getDoc, setDoc, serverTimestamp } = firestoreModule;
 
-    const requestId = await computeRequestId(emailLower);
-    const requestRef = doc(db, "accessRequests", requestId);
-    const [allowSnap, hashedSnap, emailSnap] = await Promise.all([
-      getDoc(doc(db, "allowedUsers", emailLower)),
-      getDoc(requestRef),
-      getDoc(doc(db, "accessRequests", emailLower))
-    ]);
-
-    const allowExists = allowSnap.exists();
-    const allowApproved = allowExists && allowSnap.data()?.approved === true;
-    const emailReqStatus = emailSnap.exists() ? (emailSnap.data()?.status || "pending") : "none";
-
-    if (allowExists && !allowApproved) {
-      return {
-        status: "rejected",
-        email: user.email,
-        message: `הרשאת הגישה עבור ${user.email} בוטלה.`
-      };
-    }
-
-    if (emailReqStatus === "revoked") {
-      return {
-        status: "rejected",
-        email: user.email,
-        message: `הרשאת הגישה עבור ${user.email} בוטלה.`
-      };
-    }
-
-    const existingSnap = hashedSnap.exists() ? hashedSnap : null;
-    const existingData = existingSnap ? (existingSnap.data() || {}) : null;
-    const existingStatus = existingData ? (existingData.status || "pending") : "none";
-
-    if (existingStatus === "revoked") {
-      return {
-        status: "rejected",
-        email: user.email,
-        message: `הרשאת הגישה עבור ${user.email} בוטלה.`
-      };
-    }
-
-    if (allowApproved || existingStatus === "approved" || emailReqStatus === "approved" || isLegacyApprovedEmail(emailLower)) {
-      return {
-        status: "already_authorized",
-        email: user.email,
-        message: "לחשבון זה כבר קיימת הרשאת גישה מאושרת. ניתן להתחבר כרגיל."
-      };
-    }
-
-    const displayName = (typeof user.displayName === "string" && user.displayName.trim())
-      ? user.displayName.trim().slice(0, 80)
-      : ((existingData?.name && String(existingData.name).trim()) || emailLower);
-
-    // Case A: Request already exists as 'pending'
-    if (existingStatus === "pending") {
-      if (existingData?.notificationSent === true) {
+      if (isBootstrapAdminEmail(emailLower)) {
         return {
-          status: "duplicate_pending",
-          requestId,
+          status: "already_authorized",
           email: user.email,
-          message: `כבר נשלחה בקשת גישה עבור ${user.email} והיא ממתינה לאישור.`
+          message: "לחשבון זה כבר קיימת הרשאת מנהל במערכת. ניתן להתחבר כרגיל."
         };
       }
 
-      // Retry failed email notification WITHOUT creating a duplicate request or changing reopenCount
-      const retryNotify = await dispatchAccessRequestNotification(
-        { action: "notify", requestId, idToken, name: displayName },
-        deps
-      );
-      if (retryNotify.ok) {
+      const requestId = await computeRequestId(emailLower);
+      const requestRef = doc(db, "accessRequests", requestId);
+      const [allowSnap, hashedSnap, emailSnap] = await Promise.all([
+        getDoc(doc(db, "allowedUsers", emailLower)),
+        getDoc(requestRef),
+        getDoc(doc(db, "accessRequests", emailLower))
+      ]);
+
+      const allowExists = allowSnap.exists();
+      const allowApproved = allowExists && allowSnap.data()?.approved === true;
+      const emailReqStatus = emailSnap.exists() ? (emailSnap.data()?.status || "pending") : "none";
+
+      if (allowExists && !allowApproved) {
         return {
-          status: "notification_retried",
-          requestId,
+          status: "rejected",
           email: user.email,
-          message: `בקשת הגישה עבור ${user.email} כבר קיימת במערכת, והתראת המייל למנהל נשלחה כעת מחדש.`
+          message: `הרשאת הגישה עבור ${user.email} בוטלה.`
         };
       }
-      return {
-        status: "submitted_notification_pending",
-        requestId,
-        email: user.email,
-        message: `בקשת הגישה עבור ${user.email} שמורה במערכת, אך שליחת ההתראה במייל נכשלה זמנית. ניתן ללחוץ שוב כדי לנסות לשלוח התראה.`
-      };
-    }
 
-    // Case B: Previously 'rejected' request -> reopen back to 'pending' (never auto-approve)
-    if (existingStatus === "rejected") {
-      const prevCount = Number.isInteger(existingData?.reopenCount) ? existingData.reopenCount : 0;
+      if (emailReqStatus === "revoked") {
+        return {
+          status: "rejected",
+          email: user.email,
+          message: `הרשאת הגישה עבור ${user.email} בוטלה.`
+        };
+      }
+
+      const existingSnap = hashedSnap.exists() ? hashedSnap : null;
+      const existingData = existingSnap ? (existingSnap.data() || {}) : null;
+      const existingStatus = existingData ? (existingData.status || "pending") : "none";
+
+      if (existingStatus === "revoked") {
+        return {
+          status: "rejected",
+          email: user.email,
+          message: `הרשאת הגישה עבור ${user.email} בוטלה.`
+        };
+      }
+
+      if (allowApproved || existingStatus === "approved" || emailReqStatus === "approved" || isLegacyApprovedEmail(emailLower)) {
+        return {
+          status: "already_authorized",
+          email: user.email,
+          message: "לחשבון זה כבר קיימת הרשאת גישה מאושרת. ניתן להתחבר כרגיל."
+        };
+      }
+
+      const displayName = (typeof user.displayName === "string" && user.displayName.trim())
+        ? user.displayName.trim().slice(0, 80)
+        : ((existingData?.name && String(existingData.name).trim()) || emailLower);
+
+      // Case A: Request already exists as 'pending'
+      if (existingStatus === "pending") {
+        if (existingData?.notificationSent === true) {
+          return {
+            status: "duplicate_pending",
+            requestId,
+            email: user.email,
+            message: `כבר נשלחה בקשת גישה עבור ${user.email} והיא ממתינה לאישור.`
+          };
+        }
+
+        // Retry failed email notification WITHOUT creating a duplicate request or changing reopenCount
+        const retryNotify = await dispatchAccessRequestNotification(
+          { action: "notify", requestId, idToken, name: displayName },
+          deps
+        );
+        if (retryNotify.ok) {
+          return {
+            status: "notification_retried",
+            requestId,
+            email: user.email,
+            message: `בקשת הגישה עבור ${user.email} כבר קיימת במערכת, והתראת המייל למנהל נשלחה כעת מחדש.`
+          };
+        }
+        return {
+          status: "submitted_notification_pending",
+          requestId,
+          email: user.email,
+          message: `בקשת הגישה עבור ${user.email} שמורה במערכת, אך שליחת ההתראה במייל נכשלה זמנית. ניתן ללחוץ שוב כדי לנסות לשלוח התראה.`
+        };
+      }
+
+      // Case B: Previously 'rejected' request -> enforce 24-hour cooldown before reopening to 'pending'
+      if (existingStatus === "rejected") {
+        const nowMs = typeof deps.nowMs === "number" ? deps.nowMs : Date.now();
+        const rejectionMs = getRejectionTimestampMs(existingData);
+        if (rejectionMs === null || (nowMs - rejectionMs) < REJECTION_COOLDOWN_MS) {
+          const retryAfterMs = rejectionMs === null
+            ? REJECTION_COOLDOWN_MS
+            : Math.max(0, REJECTION_COOLDOWN_MS - (nowMs - rejectionMs));
+          return {
+            status: "rejected_cooldown",
+            requestId,
+            email: user.email,
+            retryAfterMs,
+            message: `בקשת הגישה עבור ${user.email} נדחתה לאחרונה. ניתן להגיש בקשה מחודשת רק לאחר 24 שעות ממועד הדחייה (בעוד ${formatCooldownRemainingHebrew(retryAfterMs)}).`
+          };
+        }
+
+        const prevCount = Number.isInteger(existingData?.reopenCount) ? existingData.reopenCount : 0;
+        const nowServerTs = serverTimestamp();
+        try {
+          await setDoc(requestRef, {
+            uid: user.uid,
+            name: displayName,
+            displayName,
+            email: user.email.trim(),
+            emailLower,
+            status: "pending",
+            notificationSent: false,
+            reopenCount: prevCount + 1,
+            createdAt: existingData?.createdAt || nowServerTs,
+            requestedAt: nowServerTs,
+            reopenedAt: nowServerTs
+          });
+        } catch (reopenErr) {
+          if (reopenErr?.code === "permission-denied") {
+            return {
+              status: "rejected_cooldown",
+              requestId,
+              email: user.email,
+              message: `לא ניתן להגיש בקשה מחודשת עבור ${user.email} כרגע (נדרשות 24 שעות ממועד הדחייה האחרון).`
+            };
+          }
+          throw reopenErr;
+        }
+
+        const notifyRes = await dispatchAccessRequestNotification(
+          { action: "notify", requestId, idToken, name: displayName },
+          deps
+        );
+        if (notifyRes.ok) {
+          return {
+            status: "reopened",
+            requestId,
+            email: user.email,
+            message: `בקשת הגישה עבור ${user.email} הוגשה מחדש בהצלחה וממתינה לאישור מנהל.`
+          };
+        }
+        return {
+          status: "submitted_notification_pending",
+          requestId,
+          email: user.email,
+          message: `בקשת הגישה עבור ${user.email} הוגשה מחדש ונשמרה, אך שליחת התראת המייל למנהל נכשלה זמנית. ניתן לנסות שוב.`
+        };
+      }
+
+      // Case C: Brand new request -> create pending doc under req_<sha256(emailLower)>
       const nowServerTs = serverTimestamp();
-      await setDoc(requestRef, {
-        uid: user.uid,
-        name: displayName,
-        displayName,
-        email: user.email.trim(),
-        emailLower,
-        status: "pending",
-        notificationSent: false,
-        reopenCount: prevCount + 1,
-        createdAt: existingData?.createdAt || nowServerTs,
-        requestedAt: nowServerTs,
-        reopenedAt: nowServerTs
-      });
+      try {
+        await setDoc(requestRef, {
+          uid: user.uid,
+          name: displayName,
+          displayName,
+          email: user.email.trim(),
+          emailLower,
+          status: "pending",
+          notificationSent: false,
+          reopenCount: 0,
+          createdAt: nowServerTs,
+          requestedAt: nowServerTs
+        });
+      } catch (writeErr) {
+        const code = writeErr?.code || "";
+        if (code === "permission-denied" || code === "already-exists") {
+          const retrySnap = await getDoc(requestRef).catch(() => null);
+          if (retrySnap && retrySnap.exists()) {
+            const retryData = retrySnap.data() || {};
+            const retryStatus = retryData.status || "pending";
+            if (retryStatus === "pending" && retryData.notificationSent !== true) {
+              const retryNotify = await dispatchAccessRequestNotification(
+                { action: "notify", requestId, idToken, name: displayName },
+                deps
+              );
+              return {
+                status: retryNotify.ok ? "notification_retried" : "submitted_notification_pending",
+                requestId,
+                email: user.email,
+                message: retryNotify.ok
+                  ? `בקשת הגישה עבור ${user.email} כבר קיימת במערכת, והתראת המייל למנהל נשלחה כעת מחדש.`
+                  : `בקשת הגישה עבור ${user.email} שמורה במערכת, אך שליחת התראת המייל נכשלה זמנית.`
+              };
+            }
+            return {
+              status: (retryStatus === "rejected" || retryStatus === "revoked") ? "rejected" : "duplicate_pending",
+              requestId,
+              email: user.email,
+              message: (retryStatus === "rejected" || retryStatus === "revoked")
+                ? `הרשאת הגישה עבור ${user.email} נדחתה או בוטלה.`
+                : `כבר נשלחה בקשת גישה עבור ${user.email} והיא ממתינה לאישור.`
+            };
+          }
+        }
+        throw writeErr;
+      }
 
       const notifyRes = await dispatchAccessRequestNotification(
         { action: "notify", requestId, idToken, name: displayName },
@@ -713,96 +858,39 @@ export async function requestAccessWithGoogle(deps = {}) {
       );
       if (notifyRes.ok) {
         return {
-          status: "reopened",
+          status: "submitted",
           requestId,
           email: user.email,
-          message: `בקשת הגישה עבור ${user.email} הוגשה מחדש בהצלחה וממתינה לאישור מנהל.`
+          message: `בקשת הגישה עבור ${user.email} נשלחה בהצלחה וממתינה לאישור מנהל.`
         };
       }
       return {
         status: "submitted_notification_pending",
         requestId,
         email: user.email,
-        message: `בקשת הגישה עבור ${user.email} הוגשה מחדש ונשמרה, אך שליחת התראת המייל למנהל נכשלה זמנית. ניתן לנסות שוב.`
+        message: `בקשת הגישה עבור ${user.email} נשמרה במערכת, אך שליחת התראת המייל למנהל נכשלה זמנית. ניתן ללחוץ שוב כדי לנסות לשלוח התראה.`
       };
-    }
-
-    // Case C: Brand new request -> create pending doc under req_<sha256(emailLower)>
-    const nowServerTs = serverTimestamp();
-    try {
-      await setDoc(requestRef, {
-        uid: user.uid,
-        name: displayName,
-        displayName,
-        email: user.email.trim(),
-        emailLower,
-        status: "pending",
-        notificationSent: false,
-        reopenCount: 0,
-        createdAt: nowServerTs,
-        requestedAt: nowServerTs
-      });
-    } catch (writeErr) {
-      const code = writeErr?.code || "";
-      if (code === "permission-denied" || code === "already-exists") {
-        const retrySnap = await getDoc(requestRef).catch(() => null);
-        if (retrySnap && retrySnap.exists()) {
-          const retryData = retrySnap.data() || {};
-          const retryStatus = retryData.status || "pending";
-          if (retryStatus === "pending" && retryData.notificationSent !== true) {
-            const retryNotify = await dispatchAccessRequestNotification(
-              { action: "notify", requestId, idToken, name: displayName },
-              deps
-            );
-            return {
-              status: retryNotify.ok ? "notification_retried" : "submitted_notification_pending",
-              requestId,
-              email: user.email,
-              message: retryNotify.ok
-                ? `בקשת הגישה עבור ${user.email} כבר קיימת במערכת, והתראת המייל למנהל נשלחה כעת מחדש.`
-                : `בקשת הגישה עבור ${user.email} שמורה במערכת, אך שליחת התראת המייל נכשלה זמנית.`
-            };
-          }
-          return {
-            status: (retryStatus === "rejected" || retryStatus === "revoked") ? "rejected" : "duplicate_pending",
-            requestId,
-            email: user.email,
-            message: (retryStatus === "rejected" || retryStatus === "revoked")
-              ? `הרשאת הגישה עבור ${user.email} נדחתה או בוטלה.`
-              : `כבר נשלחה בקשת גישה עבור ${user.email} והיא ממתינה לאישור.`
-          };
+    } finally {
+      try {
+        if (activeAuth && signOutFn) {
+          await signOutFn(activeAuth);
         }
+      } catch (signOutErr) {
+        console.warn("[Auth] Failed to sign out after access request:", signOutErr);
       }
-      throw writeErr;
+      accessRequestDepth = Math.max(0, accessRequestDepth - 1);
     }
+  })();
 
-    const notifyRes = await dispatchAccessRequestNotification(
-      { action: "notify", requestId, idToken, name: displayName },
-      deps
-    );
-    if (notifyRes.ok) {
-      return {
-        status: "submitted",
-        requestId,
-        email: user.email,
-        message: `בקשת הגישה עבור ${user.email} נשלחה בהצלחה וממתינה לאישור מנהל.`
-      };
-    }
-    return {
-      status: "submitted_notification_pending",
-      requestId,
-      email: user.email,
-      message: `בקשת הגישה עבור ${user.email} נשמרה במערכת, אך שליחת התראת המייל למנהל נכשלה זמנית. ניתן ללחוץ שוב כדי לנסות לשלוח התראה.`
-    };
+  if (!deps.allowConcurrentTest) {
+    inFlightAccessRequestPromise = runPromise;
+  }
+  try {
+    return await runPromise;
   } finally {
-    try {
-      if (activeAuth && signOutFn) {
-        await signOutFn(activeAuth);
-      }
-    } catch (signOutErr) {
-      console.warn("[Auth] Failed to sign out after access request:", signOutErr);
+    if (inFlightAccessRequestPromise === runPromise) {
+      inFlightAccessRequestPromise = null;
     }
-    accessRequestDepth = Math.max(0, accessRequestDepth - 1);
   }
 }
 

@@ -575,6 +575,96 @@ async function runEmulatorTests() {
       assert.strictEqual(wsPending.status, 403);
     });
 
+    await test("4.4b Recently rejected request (< 24h ago) CANNOT be reopened to pending (403 server cooldown)", async () => {
+      const recentUid = 'recentRejectedUid';
+      const recentEmail = 'recent.rejected@example.com';
+      const recentReqId = reqIdForEmail(recentEmail);
+      const recentToken = createEmulatorToken(recentUid, recentEmail, true);
+      const twoHoursAgoIso = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+
+      const seedRecent = await fetch(`${baseUrl}/accessRequests/${recentReqId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': adminToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fields: {
+            email: { stringValue: recentEmail },
+            emailLower: { stringValue: recentEmail },
+            name: { stringValue: 'Recent Rejected' },
+            status: { stringValue: 'rejected' },
+            reopenCount: { integerValue: '1' },
+            notificationSent: { booleanValue: true },
+            processedAt: { timestampValue: twoHoursAgoIso },
+            createdAt: { timestampValue: '2026-08-30T10:44:58.704Z' }
+          }
+        })
+      });
+      assert.strictEqual(seedRecent.status, 200);
+
+      const reopenTooSoonRes = await fetch(commitUrl, {
+        method: 'POST',
+        headers: { 'Authorization': recentToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          writes: [{
+            update: {
+              name: `projects/${PROJECT_ID}/databases/(default)/documents/accessRequests/${recentReqId}`,
+              fields: {
+                uid: { stringValue: recentUid },
+                name: { stringValue: 'Recent Rejected' },
+                displayName: { stringValue: 'Recent Rejected' },
+                email: { stringValue: recentEmail },
+                emailLower: { stringValue: recentEmail },
+                status: { stringValue: 'pending' },
+                notificationSent: { booleanValue: false },
+                reopenCount: { integerValue: '2' },
+                createdAt: { timestampValue: '2026-08-30T10:44:58.704Z' }
+              }
+            },
+            updateTransforms: [
+              { fieldPath: 'requestedAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'reopenedAt', setToServerValue: 'REQUEST_TIME' }
+            ],
+            currentDocument: { exists: true }
+          }]
+        })
+      });
+      assert.strictEqual(reopenTooSoonRes.status, 403, 'Reopen < 24h after processedAt must be denied with 403');
+    });
+
+    await test("4.4c Self-escalation during accessRequest create (status=approved) is DENIED", async () => {
+      const attackerUid = 'attackerUid999';
+      const attackerEmail = 'attacker.selfapprove@example.com';
+      const attackerReqId = reqIdForEmail(attackerEmail);
+      const attackerToken = createEmulatorToken(attackerUid, attackerEmail, true);
+
+      const res = await fetch(commitUrl, {
+        method: 'POST',
+        headers: { 'Authorization': attackerToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          writes: [{
+            update: {
+              name: `projects/${PROJECT_ID}/databases/(default)/documents/accessRequests/${attackerReqId}`,
+              fields: {
+                uid: { stringValue: attackerUid },
+                name: { stringValue: 'Attacker' },
+                displayName: { stringValue: 'Attacker' },
+                email: { stringValue: attackerEmail },
+                emailLower: { stringValue: attackerEmail },
+                status: { stringValue: 'approved' },
+                notificationSent: { booleanValue: true },
+                reopenCount: { integerValue: '0' }
+              }
+            },
+            updateTransforms: [
+              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
+              { fieldPath: 'requestedAt', setToServerValue: 'REQUEST_TIME' }
+            ],
+            currentDocument: { exists: false }
+          }]
+        })
+      });
+      assert.strictEqual(res.status, 403);
+    });
+
     await test("4.5 Unverified email user CANNOT submit access request", async () => {
       const unvReqId = reqIdForEmail(unverifiedEmail);
       const res = await fetch(commitUrl, {
@@ -732,6 +822,54 @@ async function runEmulatorTests() {
         headers: { 'Authorization': aradToken }
       });
       assert.strictEqual(pubSchedAuth.status, 403);
+    });
+
+    await test("4.10 Unapproved & non-admin users CANNOT read/write bootstrap ADMIN workspace or self-escalate via accessRequests PATCH", async () => {
+      const randUid = 'unapprovedRandomUid';
+      const randEmail = 'random.unapproved@example.com';
+      const randToken = createEmulatorToken(randUid, randEmail, true);
+      const aradToken = createEmulatorToken('n3gkhyMMluWgfWnftAjwKlIodx83', 'arad01245@gmail.com', true);
+
+      // Unapproved user cannot read/write private workspace paths, and cannot list or write employeeSchedules
+      for (const path of [`users/${randUid}/appData/current`, `users/${randUid}/officialSchedules/latest`]) {
+        const r = await fetch(`${baseUrl}/${path}`, { headers: { 'Authorization': randToken } });
+        assert.strictEqual(r.status, 403, `Expected 403 reading ${path}`);
+        const w = await fetch(`${baseUrl}/${path}`, {
+          method: 'PATCH',
+          headers: { 'Authorization': randToken, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fields: { hack: { booleanValue: true } } })
+        });
+        assert.strictEqual(w.status, 403, `Expected 403 writing ${path}`);
+      }
+      const listSched = await fetch(`${baseUrl}/users/${randUid}/employeeSchedules`, { headers: { 'Authorization': randToken } });
+      assert.strictEqual(listSched.status, 403, 'Expected 403 listing employeeSchedules');
+      const writeSched = await fetch(`${baseUrl}/users/${randUid}/employeeSchedules/s1`, {
+        method: 'PATCH',
+        headers: { 'Authorization': randToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: { hack: { booleanValue: true } } })
+      });
+      assert.strictEqual(writeSched.status, 403, 'Expected 403 writing employeeSchedules');
+
+      // Legacy approved user (arad01245) CANNOT read or overwrite bootstrap ADMIN workspace
+      const adminReadByArad = await fetch(`${baseUrl}/users/bootstrapAdminUid/appData/current`, {
+        headers: { 'Authorization': aradToken }
+      });
+      assert.strictEqual(adminReadByArad.status, 403);
+
+      const adminWriteByArad = await fetch(`${baseUrl}/users/bootstrapAdminUid/officialSchedules/latest`, {
+        method: 'PATCH',
+        headers: { 'Authorization': aradToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: { tampered: { booleanValue: true } } })
+      });
+      assert.strictEqual(adminWriteByArad.status, 403);
+
+      // Authenticated non-admin cannot forge allowedUsers or approve anyone else
+      const aradWriteAllowlist = await fetch(`${baseUrl}/allowedUsers/${randEmail}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': aradToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: { approved: { booleanValue: true } } })
+      });
+      assert.strictEqual(aradWriteAllowlist.status, 403);
     });
 
   } finally {

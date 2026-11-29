@@ -303,7 +303,7 @@ async function runAuthAccessAndSessionTests() {
     assert.strictEqual(setDocCalls, 1);
     assert.strictEqual(notifyCalls.length, 2);
 
-    // 4. Historical rejected request (hodp21@gmail.com, reopenCount=2) -> reopened to pending, reopenCount=3, email sent
+    // 4. Historical rejected request (>24h ago, hodp21@gmail.com, reopenCount=2) -> reopened to pending, reopenCount=3, email sent
     const hodEmail = 'hodp21@gmail.com';
     const hodReqId = expectedReqId(hodEmail);
     fakeStore.set(`accessRequests/${hodReqId}`, {
@@ -312,7 +312,8 @@ async function runAuthAccessAndSessionTests() {
       status: 'rejected',
       reopenCount: 2,
       notificationSent: true,
-      createdAt: 'ORIG_TS'
+      createdAt: 'ORIG_TS',
+      processedAt: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
     });
     const hodDeps = {
       ...deps,
@@ -328,14 +329,94 @@ async function runAuthAccessAndSessionTests() {
     assert.strictEqual(notifyCalls[2].action, 'notify');
     assert.strictEqual(notifyCalls[2].requestId, hodReqId);
     assert.strictEqual(adminAuth.isAccessRequestInFlight(), false);
+
+    // 4b. Recently rejected (< 24h) -> blocked by cooldown, zero writes & zero emails
+    const coolEmail = 'cooldown.user@gmail.com';
+    const coolReqId = expectedReqId(coolEmail);
+    fakeStore.set(`accessRequests/${coolReqId}`, {
+      email: coolEmail,
+      name: 'Cool User',
+      status: 'rejected',
+      reopenCount: 1,
+      notificationSent: true,
+      processedAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString()
+    });
+    const setDocsBeforeCool = setDocCalls;
+    const notifyBeforeCool = notifyCalls.length;
+    const coolRes = await adminAuth.requestAccessWithGoogle({
+      ...deps,
+      authModule: createAuthModuleFor(coolEmail, 'cool-uid', 'Cool User')
+    });
+    assert.strictEqual(coolRes.status, 'rejected_cooldown');
+    assert.ok(coolRes.retryAfterMs > 20 * 60 * 60 * 1000);
+    assert.ok(coolRes.message.includes('24 שעות'));
+    assert.strictEqual(setDocCalls, setDocsBeforeCool);
+    assert.strictEqual(notifyCalls.length, notifyBeforeCool);
+
+    // 4c. Revoked user request -> blocked, zero writes & zero emails
+    const revEmail = 'revoked.user@gmail.com';
+    const revReqId = expectedReqId(revEmail);
+    fakeStore.set(`accessRequests/${revReqId}`, {
+      email: revEmail,
+      status: 'revoked',
+      notificationSent: true
+    });
+    const revRes = await adminAuth.requestAccessWithGoogle({
+      ...deps,
+      authModule: createAuthModuleFor(revEmail, 'rev-uid', 'Revoked User')
+    });
+    assert.strictEqual(revRes.status, 'rejected');
+    assert.ok(revRes.message.includes('בוטלה'));
+    assert.strictEqual(setDocCalls, setDocsBeforeCool);
+    assert.strictEqual(notifyCalls.length, notifyBeforeCool);
+
+    // 4d. Concurrent requestAccessWithGoogle calls share a single in-flight mutex
+    const concEmail = 'concurrent.user@gmail.com';
+    const concReqId = expectedReqId(concEmail);
+    let concPopups = 0;
+    const concAuthModule = {
+      GoogleAuthProvider: function () { this.setCustomParameters = () => {}; },
+      signInWithPopup: async () => {
+        concPopups++;
+        await new Promise(r => setTimeout(r, 25));
+        const user = {
+          uid: 'conc-uid',
+          email: concEmail,
+          displayName: 'Concurrent User',
+          emailVerified: true,
+          getIdToken: async () => `mock-id-token-${concEmail}`
+        };
+        fakeAuth.currentUser = user;
+        return { user };
+      },
+      signOut: async () => {
+        signOutCount++;
+        fakeAuth.currentUser = null;
+      }
+    };
+    const [ca, cb] = await Promise.all([
+      adminAuth.requestAccessWithGoogle({ ...deps, authModule: concAuthModule }),
+      adminAuth.requestAccessWithGoogle({ ...deps, authModule: concAuthModule })
+    ]);
+    assert.strictEqual(concPopups, 1, 'Concurrent calls must only open 1 Google popup');
+    assert.strictEqual(ca.status, 'submitted');
+    assert.strictEqual(cb.status, 'submitted');
+    assert.strictEqual(fakeStore.get(`accessRequests/${concReqId}`).status, 'pending');
+    assert.strictEqual(adminAuth.isAccessRequestInFlight(), false);
+
+    // 4e. Auth error translation includes auth/admin-restricted-operation in clear Hebrew
+    const restrictedMsg = adminAuth.translateAuthError({ code: 'auth/admin-restricted-operation' });
+    assert.ok(restrictedMsg.includes('הרשמת משתמשים חדשים'), 'Must translate auth/admin-restricted-operation');
   });
 
   // -------------------------------------------------------------
   // 5. Audited GAS Backend Execution Tests (Sandboxed VM)
   // -------------------------------------------------------------
-  test("8. Hardened GAS backend requires verified Firebase ID tokens, blocks impersonation/abuse, and retries failed emails safely", () => {
+  test("8. Hardened GAS backend requires verified Firebase ID tokens, enforces 24h cooldown + LockService, and blocks impersonation/abuse", () => {
     const hodEmail = 'hodp21@gmail.com';
     const hodReqId = expectedReqId(hodEmail);
+    const recentEmail = 'recent.rejected@gmail.com';
+    const recentReqId = expectedReqId(recentEmail);
     const attackerEmail = 'attacker@gmail.com';
 
     const firestoreDocs = new Map([
@@ -346,13 +427,26 @@ async function runAuthAccessAndSessionTests() {
           name: { stringValue: 'הוד פאר' },
           status: { stringValue: 'rejected' },
           reopenCount: { integerValue: '2' },
-          notificationSent: { booleanValue: true }
+          notificationSent: { booleanValue: true },
+          processedAt: { timestampValue: '2026-08-30T10:46:13.724Z' }
+        }
+      }],
+      [recentReqId, {
+        name: `projects/shift-arranger/databases/(default)/documents/accessRequests/${recentReqId}`,
+        fields: {
+          email: { stringValue: recentEmail },
+          name: { stringValue: 'Recent Rejected' },
+          status: { stringValue: 'rejected' },
+          reopenCount: { integerValue: '1' },
+          notificationSent: { booleanValue: true },
+          processedAt: { timestampValue: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString() }
         }
       }]
     ]);
 
     const sentEmails = [];
     let mailShouldThrow = true;
+    let lockBusy = false;
     const cacheMap = new Map();
 
     function makeJwt(email, sub) {
@@ -374,12 +468,19 @@ async function runAuthAccessAndSessionTests() {
       JSON,
       String,
       parseInt,
+      isNaN,
       PropertiesService: {
         getScriptProperties: () => ({
           getProperty: (k) => k === 'ADMIN_EMAIL' ? 'galp3er@gmail.com' : (k === 'FIREBASE_PROJECT_ID' ? 'shift-arranger' : '')
         })
       },
       ScriptApp: { getOAuthToken: () => 'sa-token' },
+      LockService: {
+        getScriptLock: () => ({
+          tryLock: () => !lockBusy,
+          releaseLock: () => {}
+        })
+      },
       CacheService: {
         getScriptCache: () => ({
           get: (k) => cacheMap.get(k) || null,
@@ -493,6 +594,26 @@ async function runAuthAccessAndSessionTests() {
     });
     assert.ok(revokedRetry.error.includes('Forbidden'));
     assert.strictEqual(firestoreDocs.get(hodReqId).fields.status.stringValue, 'revoked');
+
+    // 7. Recently rejected (< 24h) blocked by GAS server-side cooldown (cooldownActive=true, no reopen/email)
+    const recentToken = makeJwt(recentEmail, 'recent-uid');
+    const cooldownRetry = sandbox.doPost({
+      postData: { contents: JSON.stringify({ action: 'retryAccessRequest', requestId: recentReqId, idToken: recentToken }) }
+    });
+    assert.strictEqual(cooldownRetry.cooldownActive, true);
+    assert.ok(cooldownRetry.retryAfterMs > 20 * 60 * 60 * 1000);
+    assert.ok(cooldownRetry.error.includes('24'));
+    assert.strictEqual(firestoreDocs.get(recentReqId).fields.status.stringValue, 'rejected');
+    assert.strictEqual(sentEmails.length, 1);
+
+    // 8. Lock contention returns Busy without writing or sending email
+    lockBusy = true;
+    const busyNotify = sandbox.doPost({
+      postData: { contents: JSON.stringify({ action: 'notify', requestId: hodReqId, idToken: hodToken }) }
+    });
+    assert.ok(busyNotify.error.includes('Busy'));
+    assert.strictEqual(sentEmails.length, 1);
+    lockBusy = false;
   });
 
   console.log("\n=================================================");
