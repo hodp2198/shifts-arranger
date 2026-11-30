@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>אישור גישה למערכת | Shift Arranger</title>
+  <meta name="description" content="דף אישור גישה מאובטח למערכת סידור המשמרות">
+  <link rel="stylesheet" href="styles/theme.css?v=2.1">
+  <link rel="stylesheet" href="styles/base.css?v=2.1">
+  <link rel="stylesheet" href="styles/layout.css?v=2.1">
+  <link rel="stylesheet" href="styles/components.css?v=2.1">
+  <link rel="stylesheet" href="styles/auth.css?v=2.1">
+  <style>
+    .approval-container {
+      min-height: 100vh;
+      min-height: 100dvh;
+      width: 100%;
+      background: var(--bg, #eef0f3);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 32px 16px;
+      box-sizing: border-box;
+      direction: rtl;
+    }
+    .approval-card {
+      margin: auto;
+      background: var(--panel, #ffffff);
+      border-radius: 16px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.05);
+      border: 1px solid var(--line, #dedee5);
+      width: 100%;
+      max-width: 480px;
+      padding: 36px 32px;
+      box-sizing: border-box;
+    }
+    .approval-logo {
+      width: 56px;
+      height: 56px;
+      margin: 0 auto 16px;
+      background: #eaf4ed;
+      border-radius: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .approval-logo svg {
+      width: 32px;
+      height: 32px;
+      fill: #245f39;
+    }
+    .approval-title {
+      font-size: 1.45rem;
+      font-weight: 700;
+      color: var(--text, #1d1d1f);
+      margin: 0 0 6px;
+      text-align: center;
+    }
+    .approval-subtitle {
+      font-size: 0.95rem;
+      color: var(--muted, #51545a);
+      margin: 0 0 20px;
+      text-align: center;
+    }
+    .request-details-box {
+      background: #f8fafc;
+      border-radius: 10px;
+      padding: 16px;
+      margin: 16px 0;
+      border: 1px solid #edf2f7;
+      text-align: right;
+    }
+    .detail-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 0;
+      border-bottom: 1px solid #edf2f7;
+      font-size: 14px;
+    }
+    .detail-row:last-child {
+      border-bottom: none;
+    }
+    .detail-label {
+      color: #64748b;
+      font-weight: 500;
+    }
+    .detail-value {
+      color: #1e293b;
+      font-weight: 600;
+      word-break: break-all;
+    }
+    .status-badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .status-badge.pending {
+      background: #fef3c7;
+      color: #92400e;
+    }
+    .status-badge.approved {
+      background: #dcfce7;
+      color: #166534;
+    }
+    .status-badge.rejected {
+      background: #fee2e2;
+      color: #991b1b;
+    }
+    .btn-approve {
+      background: #245f39 !important;
+      color: #ffffff !important;
+      font-size: 1rem;
+      font-weight: 600;
+      padding: 13px 20px;
+      border-radius: 10px;
+      width: 100%;
+      cursor: pointer;
+      border: none;
+      transition: background 0.15s ease, opacity 0.15s ease;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+    .btn-approve:hover:not(:disabled) {
+      background: #1c4b2d !important;
+    }
+    .btn-approve:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .btn-return {
+      display: inline-block;
+      padding: 11px 20px;
+      border-radius: 8px;
+      background: #0071e3;
+      color: #ffffff;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 14px;
+      margin-top: 16px;
+    }
+    .btn-return:hover {
+      background: #005bb5;
+    }
+    .approval-notice {
+      font-size: 13px;
+      color: #64748b;
+      text-align: center;
+      margin: 12px 0 0;
+      line-height: 1.5;
+    }
+    .msg-box {
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin-bottom: 16px;
+      font-size: 14px;
+      line-height: 1.4;
+      text-align: right;
+    }
+    .msg-box.error {
+      background: #fff5f5;
+      color: #c53030;
+      border: 1px solid #feb2b2;
+    }
+    .msg-box.info {
+      background: #ebf8ff;
+      color: #2b6cb0;
+      border: 1px solid #bee3f8;
+    }
+    .msg-box.success {
+      background: #f0fff4;
+      color: #22543d;
+      border: 1px solid #9ae6b4;
+    }
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="approval-container">
+    <div class="approval-card">
+      <div class="approval-logo">
+        <svg viewBox="0 0 24 24">
+          <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/>
+        </svg>
+      </div>
+
+      <h1 class="approval-title">אישור גישה למערכת</h1>
+      <p class="approval-subtitle">בדיקה ואישור של בקשת גישה למערכת סידור המשמרות</p>
+
+      <div id="generalMessage" class="msg-box hidden" role="alert"></div>
+
+      <!-- Section A: Invalid Parameters -->
+      <div id="invalidParamsSection" class="hidden">
+        <div class="msg-box error">
+          <strong>קישור לא תקין או חסר פרטים</strong>
+          <p style="margin: 6px 0 0;">הקישור שפתח אינו מכיל מזהה בקשה או טוקן אישור תקין. אנא בדוק את הקישור שהתקבל במייל.</p>
+        </div>
+        <div style="text-align: center;">
+          <a href="/" class="btn-return">מעבר לדף הראשי</a>
+        </div>
+      </div>
+
+      <!-- Section B: Admin Authentication Required -->
+      <div id="authSection" class="hidden">
+        <div class="msg-box info" id="authPromptMsg">
+          <strong>נדרשת הזדהות כמנהל מערכת</strong>
+          <p style="margin: 6px 0 0;">לאישור בקשת הגישה, יש להתחבר באמצעות חשבון Google של המנהל המורשה (galp3er@gmail.com).</p>
+        </div>
+        <button type="button" id="adminLoginBtn" class="btn-google-login">
+          <svg width="18" height="18" viewBox="0 0 18 18">
+            <path fill="#4285F4" d="M17.64 9.2c0-.637-.057-1.251-.164-1.84H9v3.481h4.844c-.209 1.125-.843 2.078-1.796 2.717v2.258h2.908c1.702-1.567 2.684-3.874 2.684-6.616z"/>
+            <path fill="#34A853" d="M9 18c2.43 0 4.467-.806 5.956-2.184l-2.908-2.258c-.806.54-1.837.86-3.048.86-2.344 0-4.328-1.584-5.036-3.711H.957v2.332C2.438 15.983 5.482 18 9 18z"/>
+            <path fill="#FBBC05" d="M3.964 10.707c-.18-.54-.282-1.117-.282-1.707 0-.59.102-1.167.282-1.707V4.961H.957C.347 6.175 0 7.55 0 9s.347 2.825.957 4.039l3.007-2.332z"/>
+            <path fill="#EA4335" d="M9 3.58c1.321 0 2.508.454 3.44 1.345l2.582-2.58C13.463.891 11.426 0 9 0 5.482 0 2.438 2.017.957 4.961L3.964 7.293C4.672 5.166 6.656 3.58 9 3.58z"/>
+          </svg>
+          התחבר עם Google לאישור
+        </button>
+      </div>
+
+      <!-- Section C: Confirmation Card -->
+      <div id="confirmSection" class="hidden">
+        <div class="request-details-box">
+          <div class="detail-row">
+            <span class="detail-label">שם המבקש:</span>
+            <span class="detail-value" id="reqName">-</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">אימייל:</span>
+            <span class="detail-value" id="reqEmail">-</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">תאריך הגשה:</span>
+            <span class="detail-value" id="reqDate">-</span>
+          </div>
+          <div class="detail-row">
+            <span class="detail-label">סטטוס:</span>
+            <span class="detail-value"><span id="reqStatusBadge" class="status-badge pending">ממתין</span></span>
+          </div>
+        </div>
+
+        <div id="pendingActionBlock">
+          <p class="approval-notice" style="margin-bottom: 16px;">
+            לחיצה על הכפתור למטה תאשר את הרשאת הגישה של המשתמש, תאפשר לו להתחבר למערכת, ותשלח לו הודעת אישור אוטומטית במייל.
+          </p>
+          <button type="button" id="confirmApproveBtn" class="btn-approve">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>
+            </svg>
+            אישור גישה
+          </button>
+          <p class="approval-notice">
+            אבטחה: האישור מבוצע רק לאחר לחיצה יזומה. פתיחת הקישור כשלעצמה אינה משנה הרשאות.
+          </p>
+        </div>
+
+        <div id="alreadyResolvedBlock" class="hidden">
+          <div class="msg-box info" id="alreadyResolvedMsg"></div>
+          <div style="text-align: center;">
+            <a href="/" class="btn-return">מעבר לסידור המשמרות</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- Section D: Success State -->
+      <div id="successSection" class="hidden" style="text-align: center;">
+        <div class="approval-logo" style="margin-bottom: 12px; background: #dcfce7;">
+          <svg viewBox="0 0 24 24" style="fill: #166534; width: 36px; height: 36px;">
+            <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>
+          </svg>
+        </div>
+        <h2 style="color: #166534; font-size: 1.3rem; margin: 0 0 8px;">בקשת הגישה אושרה בהצלחה!</h2>
+        <p style="color: #4b5563; font-size: 0.95rem; margin: 0 0 16px;" id="successDetails">
+          המשתמש מורשה כעת להיכנס למערכת סידור המשמרות. הודעת אישור נשלחה לכתובת המייל שלו.
+        </p>
+        <a href="/" class="btn-return">מעבר לסידור המשמרות</a>
+      </div>
+
+    </div>
+  </div>
+
+  <script type="module">
+    import {
+      loginWithGoogle,
+      logoutAdmin,
+      getCurrentAdminUser,
+      onAdminAuthStateChanged,
+      isBootstrapAdminEmail,
+      getAccessRequestDetails,
+      approveAccessRequest,
+      parseFirestoreTimestampMs
+    } from "./src/auth/adminAuthService.js";
+
+    const params = new URLSearchParams(window.location.search);
+    const requestId = (params.get("requestId") || "").trim();
+    const token = (params.get("token") || "").trim();
+
+    const generalMessage = document.getElementById("generalMessage");
+    const invalidParamsSection = document.getElementById("invalidParamsSection");
+    const authSection = document.getElementById("authSection");
+    const authPromptMsg = document.getElementById("authPromptMsg");
+    const adminLoginBtn = document.getElementById("adminLoginBtn");
+    const confirmSection = document.getElementById("confirmSection");
+    const reqName = document.getElementById("reqName");
+    const reqEmail = document.getElementById("reqEmail");
+    const reqDate = document.getElementById("reqDate");
+    const reqStatusBadge = document.getElementById("reqStatusBadge");
+    const pendingActionBlock = document.getElementById("pendingActionBlock");
+    const confirmApproveBtn = document.getElementById("confirmApproveBtn");
+    const alreadyResolvedBlock = document.getElementById("alreadyResolvedBlock");
+    const alreadyResolvedMsg = document.getElementById("alreadyResolvedMsg");
+    const successSection = document.getElementById("successSection");
+    const successDetails = document.getElementById("successDetails");
+
+    function showGeneralMessage(text, type = "error") {
+      generalMessage.className = `msg-box ${type}`;
+      generalMessage.textContent = text;
+      generalMessage.classList.remove("hidden");
+    }
+
+    function hideGeneralMessage() {
+      generalMessage.classList.add("hidden");
+    }
+
+    // 1. Validate URL Parameters
+    if (!requestId || !/^req_[a-f0-9]{64}$/i.test(requestId) || !token) {
+      invalidParamsSection.classList.remove("hidden");
+    } else {
+      // 2. Attach Auth State Listener
+      onAdminAuthStateChanged(async user => {
+        hideGeneralMessage();
+        if (!user) {
+          showAuthSection("יש להתחבר עם חשבון Google של המנהל (galp3er@gmail.com) כדי לאשר את הבקשה.");
+          return;
+        }
+
+        if (!isBootstrapAdminEmail(user.email)) {
+          showAuthSection(`החשבון המחובר (${user.email}) אינו מורשה לאשר בקשות. יש להתחבר באמצעות חשבון המנהל (galp3er@gmail.com).`);
+          return;
+        }
+
+        // Authenticated authorized admin
+        authSection.classList.add("hidden");
+        await loadRequestDetails(user);
+      });
+    }
+
+    function showAuthSection(message) {
+      confirmSection.classList.add("hidden");
+      successSection.classList.add("hidden");
+      authSection.classList.remove("hidden");
+      authPromptMsg.querySelector("p").textContent = message;
+    }
+
+    adminLoginBtn.addEventListener("click", async () => {
+      adminLoginBtn.disabled = true;
+      try {
+        await loginWithGoogle();
+      } catch (err) {
+        showGeneralMessage(err.message || "שגיאה בהתחברות עם Google.");
+      } finally {
+        adminLoginBtn.disabled = false;
+      }
+    });
+
+    async function loadRequestDetails(user) {
+      confirmSection.classList.remove("hidden");
+      reqName.textContent = "טוען...";
+      reqEmail.textContent = "...";
+      reqDate.textContent = "...";
+
+      const res = await getAccessRequestDetails(requestId);
+      if (!res.ok) {
+        showGeneralMessage(res.error || "שגיאה בטעינת נתוני הבקשה.");
+        return;
+      }
+
+      const data = res.data || {};
+      const name = data.name || data.displayName || "משתמש";
+      const email = data.email || "-";
+      const status = data.status || "pending";
+      const requestedAtMs = parseFirestoreTimestampMs(data.requestedAt || data.createdAt);
+      const formattedDate = requestedAtMs ? new Date(requestedAtMs).toLocaleString("he-IL") : "לא ידוע";
+
+      reqName.textContent = name;
+      reqEmail.textContent = email;
+      reqDate.textContent = formattedDate;
+
+      // Check current state:
+      if (status === "approved") {
+        reqStatusBadge.className = "status-badge approved";
+        reqStatusBadge.textContent = "אושר";
+        pendingActionBlock.classList.add("hidden");
+        alreadyResolvedBlock.classList.remove("hidden");
+        alreadyResolvedMsg.textContent = `בקשת הגישה עבור ${email} כבר אושרה בעבר.`;
+        return;
+      }
+
+      if (data.approvalTokenUsed === true) {
+        reqStatusBadge.className = "status-badge rejected";
+        reqStatusBadge.textContent = "קישור נוצל";
+        pendingActionBlock.classList.add("hidden");
+        alreadyResolvedBlock.classList.remove("hidden");
+        alreadyResolvedMsg.textContent = "קישור האישור כבר נוצל לביצוע פעולה.";
+        return;
+      }
+
+      const expiresAtMs = parseFirestoreTimestampMs(data.approvalTokenExpiresAt);
+      if (expiresAtMs && Date.now() > expiresAtMs) {
+        reqStatusBadge.className = "status-badge rejected";
+        reqStatusBadge.textContent = "פג תוקף";
+        pendingActionBlock.classList.add("hidden");
+        alreadyResolvedBlock.classList.remove("hidden");
+        alreadyResolvedMsg.textContent = "פג תוקפו של קישור האישור (הקישור היה בתוקף ל-72 שעות).";
+        return;
+      }
+
+      reqStatusBadge.className = "status-badge pending";
+      reqStatusBadge.textContent = "ממתין לאישור";
+      pendingActionBlock.classList.remove("hidden");
+      alreadyResolvedBlock.classList.add("hidden");
+    }
+
+    // 3. User Initiated Approval Confirmation
+    confirmApproveBtn.addEventListener("click", async () => {
+      confirmApproveBtn.disabled = true;
+      confirmApproveBtn.innerHTML = `
+        <span class="auth-spinner dark" style="display:inline-block; vertical-align:middle; margin-left:8px;"></span>
+        מאשר גישה ומעדכן הרשאות...
+      `;
+      hideGeneralMessage();
+
+      try {
+        const result = await approveAccessRequest({ requestId, token });
+        if (result.ok) {
+          confirmSection.classList.add("hidden");
+          successSection.classList.remove("hidden");
+          const email = reqEmail.textContent || "המשתמש";
+          successDetails.textContent = `המשתמש ${email} מורשה כעת להיכנס למערכת סידור המשמרות. הודעת אישור נשלחה לכתובת המייל שלו.`;
+        } else {
+          showGeneralMessage(result.error || "אישור הבקשה נכשל.");
+          confirmApproveBtn.disabled = false;
+          confirmApproveBtn.innerHTML = `
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>
+            </svg>
+            אישור גישה
+          `;
+          if (result.alreadyApproved || result.tokenUsed || result.tokenExpired) {
+            pendingActionBlock.classList.add("hidden");
+            alreadyResolvedBlock.classList.remove("hidden");
+            alreadyResolvedMsg.textContent = result.error;
+          }
+        }
+      } catch (err) {
+        showGeneralMessage(err.message || "אירעה שגיאה בלתי צפויה.");
+        confirmApproveBtn.disabled = false;
+        confirmApproveBtn.innerHTML = `אישור גישה`;
+      }
+    });
+  </script>
+</body>
+</html>

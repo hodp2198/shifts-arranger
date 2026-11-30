@@ -894,6 +894,153 @@ export async function requestAccessWithGoogle(deps = {}) {
   }
 }
 
+/**
+ * Computes SHA-256 hex digest for arbitrary input string.
+ */
+export async function computeTokenSha256(str) {
+  const normalized = typeof str === "string" ? str.trim() : "";
+  if (!normalized) return "";
+  const data = new TextEncoder().encode(normalized);
+  const hashBuffer = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map(b => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Retrieves access request document details for verification by an authorized admin.
+ */
+export async function getAccessRequestDetails(requestId, deps = {}) {
+  if (!requestId || typeof requestId !== "string" || !/^req_[a-f0-9]{64}$/i.test(requestId)) {
+    return { ok: false, error: "מזהה בקשה לא תקין." };
+  }
+
+  const user = deps.user || getCurrentAdminUser() || authInstance?.currentUser;
+  if (!user || !user.email || user.emailVerified !== true || !isBootstrapAdminEmail(user.email)) {
+    return { ok: false, error: "נדרשת הזדהות כמנהל מורשה לצפייה בפרטי הבקשה.", unauthorized: true };
+  }
+
+  try {
+    const firestoreCtx = (deps.db && deps.firestoreModule)
+      ? { db: deps.db, firestoreModule: deps.firestoreModule }
+      : await getAuthFirestore();
+    const { db, firestoreModule } = firestoreCtx;
+    const { doc, getDoc } = firestoreModule;
+    const snap = await getDoc(doc(db, "accessRequests", requestId));
+    if (!snap.exists()) {
+      return { ok: false, error: "בקשת הגישה לא נמצאה במערכת." };
+    }
+    return { ok: true, data: snap.data() };
+  } catch (err) {
+    console.warn("[Auth] getAccessRequestDetails error:", err);
+    return { ok: false, error: "שגיאה בטעינת פרטי הבקשה מ-Firestore.", originalError: err };
+  }
+}
+
+/**
+ * Confirms approval of an access request by an authorized admin.
+ * Requires:
+ * 1. Authenticated & verified super-admin (galp3er@gmail.com).
+ * 2. Valid, non-expired, single-use approval token.
+ * Dispatches to GAS backend (or updates Firestore in isolated local tests).
+ */
+export async function approveAccessRequest({ requestId, token, idToken }, deps = {}) {
+  if (!requestId || typeof requestId !== "string" || !/^req_[a-f0-9]{64}$/i.test(requestId)) {
+    return { ok: false, error: "מזהה בקשה לא תקין." };
+  }
+  if (!token || typeof token !== "string" || !token.trim()) {
+    return { ok: false, error: "טוקן אישור חסר או לא תקין." };
+  }
+
+  const user = deps.user || getCurrentAdminUser() || authInstance?.currentUser;
+  if (!user || !user.email || user.emailVerified !== true || !isBootstrapAdminEmail(user.email)) {
+    return { ok: false, error: "פעולה זו מותרת רק למנהל מערכת מורשה.", unauthorized: true };
+  }
+
+  const fetchFn = deps.fetchFn || (typeof fetch === "function" ? fetch : null);
+  const gasUrl = deps.gasUrl ?? (isLocalEnvironment() ? "" : DEFAULT_GAS_BACKEND_URL);
+
+  // If live GAS backend URL is configured or provided via deps, dispatch to GAS
+  if (gasUrl && fetchFn) {
+    try {
+      const adminIdToken = idToken || deps.idToken || (typeof user.getIdToken === "function" ? await user.getIdToken(true) : "");
+      if (!adminIdToken) {
+        return { ok: false, error: "לא ניתן היה להפיק מזהה אבטחה (ID token) עבור המנהל." };
+      }
+
+      const resp = await fetchFn(gasUrl, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({ action: "approve", requestId, token: token.trim(), idToken: adminIdToken })
+      });
+      const text = await resp.text().catch(() => "");
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch (_) {}
+
+      if (resp.ok && data.success) {
+        return { ok: true, message: data.message || "הבקשה אושרה בהצלחה.", data };
+      }
+      return {
+        ok: false,
+        error: data.error || "אישור הבקשה נכשל.",
+        alreadyApproved: Boolean(data.alreadyApproved),
+        tokenUsed: Boolean(data.tokenUsed),
+        tokenExpired: Boolean(data.tokenExpired),
+        data
+      };
+    } catch (err) {
+      console.warn("[Auth] approveAccessRequest dispatch failed:", err);
+      return { ok: false, error: "שגיאת תקשורת עם שרת האישורים.", originalError: err };
+    }
+  }
+
+  // Fallback for isolated local environment without live GAS
+  try {
+    const firestoreCtx = (deps.db && deps.firestoreModule)
+      ? { db: deps.db, firestoreModule: deps.firestoreModule }
+      : await getAuthFirestore();
+    const { db, firestoreModule } = firestoreCtx;
+    const { doc, getDoc, updateDoc, serverTimestamp } = firestoreModule;
+    const requestRef = doc(db, "accessRequests", requestId);
+    const snap = await getDoc(requestRef);
+    if (!snap.exists()) {
+      return { ok: false, error: "בקשת הגישה לא נמצאה במערכת." };
+    }
+    const data = snap.data() || {};
+    if (data.status === "approved") {
+      return { ok: false, error: "בקשת הגישה כבר אושרה בעבר.", alreadyApproved: true };
+    }
+    if (data.approvalTokenUsed === true) {
+      return { ok: false, error: "קישור האישור כבר נוצל.", tokenUsed: true };
+    }
+    if (data.approvalTokenHash) {
+      const tokenHash = await computeTokenSha256(token);
+      if (tokenHash !== data.approvalTokenHash) {
+        return { ok: false, error: "טוקן אישור שגוי או לא תקף." };
+      }
+    }
+    const expiresAtMs = parseFirestoreTimestampMs(data.approvalTokenExpiresAt);
+    if (expiresAtMs && Date.now() > expiresAtMs) {
+      return { ok: false, error: "פג תוקפו של קישור האישור.", tokenExpired: true };
+    }
+
+    const nowServerTs = typeof serverTimestamp === "function" ? serverTimestamp() : new Date();
+    await updateDoc(requestRef, {
+      status: "approved",
+      approvalTokenUsed: true,
+      approvedAt: nowServerTs,
+      processedAt: nowServerTs,
+      processedBy: user.email
+    });
+    return { ok: true, message: `המשתמש ${data.email || ""} אושר בהצלחה.` };
+  } catch (err) {
+    console.warn("[Auth] approveAccessRequest local execution error:", err);
+    return { ok: false, error: "שגיאה בעדכון מסד הנתונים.", originalError: err };
+  }
+}
+
 export async function logoutAdmin() {
   const isLocal = isLocalEnvironment();
   const emulatorActive = isLocal ? await probeEmulator() : false;

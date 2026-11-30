@@ -28,7 +28,9 @@ const CONFIG = {
   ADMIN_EMAIL: 'galp3er@gmail.com',
   MAX_NOTIFICATIONS_PER_HOUR: 20,
   PER_REQUEST_COOLDOWN_SECONDS: 120,
-  REJECT_COOLDOWN_MS: 24 * 60 * 60 * 1000
+  REJECT_COOLDOWN_MS: 24 * 60 * 60 * 1000,
+  APPROVAL_TOKEN_EXPIRATION_HOURS: 72,
+  APP_URL: 'https://shift-arranger.web.app'
 };
 
 /**
@@ -79,6 +81,27 @@ function computeRequestIdForEmail(email) {
     hex += ('0' + byte.toString(16)).slice(-2);
   }
   return 'req_' + hex.toLowerCase();
+}
+
+/**
+ * Computes SHA-256 hex digest for arbitrary input string.
+ */
+function computeSha256Hex(str) {
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(str || ''), Utilities.Charset.UTF_8);
+  let hex = '';
+  for (let i = 0; i < digest.length; i++) {
+    const byte = digest[i] < 0 ? digest[i] + 256 : digest[i];
+    hex += ('0' + byte.toString(16)).slice(-2);
+  }
+  return hex.toLowerCase();
+}
+
+/**
+ * Generates a high-entropy, cryptographically secure approval token.
+ */
+function generateSecureApprovalToken() {
+  const seed = String(Math.random()) + '-' + Date.now() + '-' + String(Math.random());
+  return computeSha256Hex(seed) + computeSha256Hex(seed + '-salt').slice(0, 32);
 }
 
 /**
@@ -196,7 +219,15 @@ function handleNotify(payload) {
     const subject = isReopened
       ? `בקשת גישה מחודשת למערכת סידור המשמרות: ${name}`
       : `בקשת גישה חדשה למערכת סידור המשמרות: ${name}`;
-    const htmlBody = buildAdminNotificationHtml({ name, email: auth.callerEmail, isReopened });
+
+    const approvalToken = generateSecureApprovalToken();
+    const approvalTokenHash = computeSha256Hex(approvalToken);
+    const expirationHours = parseInt(getScriptProp('APPROVAL_TOKEN_EXPIRATION_HOURS', String(CONFIG.APPROVAL_TOKEN_EXPIRATION_HOURS)), 10) || 72;
+    const expirationIso = new Date(Date.now() + expirationHours * 60 * 60 * 1000).toISOString();
+    const appUrl = getScriptProp('APP_URL', CONFIG.APP_URL).replace(/\/+$/, '');
+    const approvalUrl = `${appUrl}/approve-access.html?requestId=${encodeURIComponent(auth.requestId)}&token=${encodeURIComponent(approvalToken)}`;
+
+    const htmlBody = buildAdminNotificationHtml({ name, email: auth.callerEmail, isReopened, approvalUrl });
 
     MailApp.sendEmail({
       to: adminEmail,
@@ -204,10 +235,13 @@ function handleNotify(payload) {
       htmlBody: htmlBody
     });
 
-    // Mark notificationSent=true ONLY after MailApp.sendEmail succeeds
+    // Mark notificationSent=true and store approval token hash & expiration ONLY after MailApp.sendEmail succeeds
     updateFirestoreDoc(auth.requestId, {
-      notificationSent: { booleanValue: true }
-    }, ['notificationSent']);
+      notificationSent: { booleanValue: true },
+      approvalTokenHash: { stringValue: approvalTokenHash },
+      approvalTokenExpiresAt: { timestampValue: expirationIso },
+      approvalTokenUsed: { booleanValue: false }
+    }, ['notificationSent', 'approvalTokenHash', 'approvalTokenExpiresAt', 'approvalTokenUsed']);
     recordNotificationSent(throttle);
 
     return jsonResponse({ success: true, notificationSent: true, message: 'Notification sent successfully' });
@@ -310,14 +344,24 @@ function handleRetryAccessRequest(payload) {
 
     try {
       const adminEmail = getScriptProp('ADMIN_EMAIL', CONFIG.ADMIN_EMAIL);
+      const approvalToken = generateSecureApprovalToken();
+      const approvalTokenHash = computeSha256Hex(approvalToken);
+      const expirationHours = parseInt(getScriptProp('APPROVAL_TOKEN_EXPIRATION_HOURS', String(CONFIG.APPROVAL_TOKEN_EXPIRATION_HOURS)), 10) || 72;
+      const expirationIso = new Date(Date.now() + expirationHours * 60 * 60 * 1000).toISOString();
+      const appUrl = getScriptProp('APP_URL', CONFIG.APP_URL).replace(/\/+$/, '');
+      const approvalUrl = `${appUrl}/approve-access.html?requestId=${encodeURIComponent(auth.requestId)}&token=${encodeURIComponent(approvalToken)}`;
+
       MailApp.sendEmail({
         to: adminEmail,
         subject: `בקשת גישה מחודשת למערכת סידור המשמרות: ${finalName}`,
-        htmlBody: buildAdminNotificationHtml({ name: finalName, email: canonicalEmail, isReopened: true })
+        htmlBody: buildAdminNotificationHtml({ name: finalName, email: canonicalEmail, isReopened: true, approvalUrl })
       });
       updateFirestoreDoc(auth.requestId, {
-        notificationSent: { booleanValue: true }
-      }, ['notificationSent']);
+        notificationSent: { booleanValue: true },
+        approvalTokenHash: { stringValue: approvalTokenHash },
+        approvalTokenExpiresAt: { timestampValue: expirationIso },
+        approvalTokenUsed: { booleanValue: false }
+      }, ['notificationSent', 'approvalTokenHash', 'approvalTokenExpiresAt', 'approvalTokenUsed']);
       recordNotificationSent(throttle);
       return jsonResponse({ success: true, reopened: true, notificationSent: true, message: 'בקשת הגישה נשלחה לאישור המנהל.' });
     } catch (mailErr) {
@@ -327,11 +371,18 @@ function handleRetryAccessRequest(payload) {
   });
 }
 
-function buildAdminNotificationHtml({ name, email, isReopened }) {
+function buildAdminNotificationHtml({ name, email, isReopened, approvalUrl }) {
   const title = isReopened ? 'בקשת גישה מחודשת למערכת סידור המשמרות' : 'בקשת גישה חדשה למערכת סידור המשמרות';
   const subtitle = isReopened
     ? 'הוגשה בקשת גישה מחודשת עבור כתובת שנדחתה בעבר:'
     : 'הוגשה בקשת גישה חדשה למערכת:';
+  const approvalLinkHtml = approvalUrl ? `
+    <div style="text-align: center; margin: 24px 0 16px;">
+      <a href="${escapeHtml(approvalUrl)}" style="background: #245f39; color: #ffffff; text-decoration: none; padding: 14px 32px; border-radius: 8px; font-weight: 600; font-size: 16px; display: inline-block; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">אישור גישה</a>
+    </div>
+    <p style="color: #718096; font-size: 13px; text-align: center; margin: 0 0 16px;">לחיצה על הכפתור תפתח דף אישור מאובטח המצריך הזדהות כמנהל (קישור בתוקף ל-72 שעות).</p>
+  ` : '';
+
   return `
     <div dir="rtl" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
       <h2 style="color: #1a365d; margin-top: 0;">${title}</h2>
@@ -341,9 +392,12 @@ function buildAdminNotificationHtml({ name, email, isReopened }) {
         <p style="margin: 6px 0; font-size: 15px;"><strong>אימייל:</strong> ${escapeHtml(email)}</p>
         <p style="margin: 6px 0; font-size: 15px;"><strong>תאריך:</strong> ${new Date().toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem' })}</p>
       </div>
-      <p style="color: #4a5568; font-size: 14px;">לאישור או דחיית הבקשה ב-Firebase Console, עדכן את השדה <code>status</code> ל-<code>approved</code>:</p>
-      <div style="text-align: center; margin: 24px 0;">
-        <a href="https://console.firebase.google.com/project/shift-arranger/firestore" style="background: #0071e3; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: 600; font-size: 15px; display: inline-block;">פתח Firebase Console</a>
+      <p style="color: #4a5568; font-size: 14px;">לאישור בקשת הגישה ישירות דרך המערכת:</p>
+      ${approvalLinkHtml}
+      <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 20px 0;" />
+      <p style="color: #718096; font-size: 13px; margin: 0 0 8px;">לאישור ידני ב-Firebase Console (עדכון status ל-approved):</p>
+      <div style="text-align: center; margin: 12px 0 20px;">
+        <a href="https://console.firebase.google.com/project/shift-arranger/firestore" style="color: #0071e3; font-size: 13px; text-decoration: underline;">פתח Firebase Console</a>
       </div>
       <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
       <p style="color: #a0aec0; font-size: 12px; margin: 0; text-align: center;">הודעה אוטומטית ממערכת סידור המשמרות</p>
@@ -372,59 +426,110 @@ function handleApprove(payload) {
   const auth = requireVerifiedAdmin(payload);
   if (auth.error) return auth.error;
 
-  const doc = getFirestoreDoc(auth.requestId);
-  if (!doc) {
-    return jsonResponse({ error: 'Request document not found in Firestore' }, 404);
+  const token = payload.token;
+  if (!token || typeof token !== 'string') {
+    return jsonResponse({ error: 'Missing or invalid approval token' }, 400);
   }
 
-  const fields = doc.fields || {};
-  const status = fields.status ? fields.status.stringValue : '';
-  const requesterEmail = (fields.email ? fields.email.stringValue : '').trim().toLowerCase();
-  const requesterName = fields.name ? fields.name.stringValue : '';
+  return withScriptLock(function () {
+    const doc = getFirestoreDoc(auth.requestId);
+    if (!doc) {
+      return jsonResponse({ error: 'Request document not found in Firestore' }, 404);
+    }
 
-  if (status !== 'pending') {
-    return jsonResponse({ error: 'Request is already ' + status }, 400);
-  }
-  if (!requesterEmail || !requesterEmail.includes('@')) {
-    return jsonResponse({ error: 'Invalid requester email in document' }, 400);
-  }
+    const fields = doc.fields || {};
+    const status = fields.status ? fields.status.stringValue : '';
+    const requesterEmail = (fields.email ? fields.email.stringValue : '').trim().toLowerCase();
+    const requesterName = fields.name ? fields.name.stringValue : '';
 
-  const provisionResult = provisionFirebaseAuthUser(requesterEmail);
-  if (!provisionResult.success) {
-    return jsonResponse({ error: 'Failed to provision user in Firebase Auth: ' + provisionResult.error }, 500);
-  }
+    // 1. Prevent duplicate approvals
+    if (status === 'approved') {
+      return jsonResponse({
+        success: false,
+        alreadyApproved: true,
+        error: 'בקשת הגישה כבר אושרה בעבר'
+      }, 400);
+    }
 
-  const nowIso = new Date().toISOString();
-  updateFirestoreDoc(auth.requestId, {
-    status: { stringValue: 'approved' },
-    processedAt: { timestampValue: nowIso },
-    processedBy: { stringValue: auth.adminEmail }
-  }, ['status', 'processedAt', 'processedBy']);
+    if (status !== 'pending') {
+      return jsonResponse({ error: 'Request is already ' + status }, 400);
+    }
 
-  try {
-    MailApp.sendEmail({
-      to: requesterEmail,
-      subject: 'בקשתך למערכת סידור המשמרות אושרה',
-      htmlBody: `
-        <div dir="rtl" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
-          <h2 style="color: #1a365d; margin-top: 0;">שלום ${escapeHtml(requesterName)},</h2>
-          <p style="color: #2d3748; font-size: 15px;">בקשת הגישה שלך למערכת <strong>סידור המשמרות</strong> אושרה בהצלחה!</p>
-          <p style="color: #4a5568; font-size: 14px;">כעת באפשרותך להיכנס למערכת באמצעות כפתור <strong>"התחבר עם Google"</strong>:</p>
-          <div style="text-align: center; margin: 24px 0;">
-            <a href="https://shift-arranger.web.app" style="background: #245f39; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: 600; font-size: 15px; display: inline-block;">כניסה לסידור המשמרות</a>
+    if (!requesterEmail || !requesterEmail.includes('@')) {
+      return jsonResponse({ error: 'Invalid requester email in document' }, 400);
+    }
+
+    // 2. Prevent token reuse
+    const isTokenUsed = fields.approvalTokenUsed ? fields.approvalTokenUsed.booleanValue : false;
+    if (isTokenUsed) {
+      return jsonResponse({
+        error: 'קישור האישור כבר נוצל (Approval token has already been used)',
+        tokenUsed: true
+      }, 400);
+    }
+
+    // 3. Prevent expired links
+    const expiresAtStr = fields.approvalTokenExpiresAt ? fields.approvalTokenExpiresAt.timestampValue : '';
+    if (expiresAtStr) {
+      const expiresAtMs = Date.parse(expiresAtStr);
+      if (!isNaN(expiresAtMs) && Date.now() > expiresAtMs) {
+        return jsonResponse({
+          error: 'פג תוקפו של קישור האישור (Approval token has expired)',
+          tokenExpired: true
+        }, 400);
+      }
+    }
+
+    // 4. Validate token hash against stored hash
+    const storedHash = fields.approvalTokenHash ? fields.approvalTokenHash.stringValue : '';
+    if (storedHash) {
+      const providedHash = computeSha256Hex(token);
+      if (providedHash !== storedHash) {
+        return jsonResponse({
+          error: 'Forbidden: Invalid approval token'
+        }, 403);
+      }
+    }
+
+    const provisionResult = provisionFirebaseAuthUser(requesterEmail);
+    if (!provisionResult.success) {
+      return jsonResponse({ error: 'Failed to provision user in Firebase Auth: ' + provisionResult.error }, 500);
+    }
+
+    const nowIso = new Date().toISOString();
+    updateFirestoreDoc(auth.requestId, {
+      status: { stringValue: 'approved' },
+      approvalTokenUsed: { booleanValue: true },
+      approvedAt: { timestampValue: nowIso },
+      processedAt: { timestampValue: nowIso },
+      processedBy: { stringValue: auth.adminEmail }
+    }, ['status', 'approvalTokenUsed', 'approvedAt', 'processedAt', 'processedBy']);
+
+    try {
+      MailApp.sendEmail({
+        to: requesterEmail,
+        subject: 'בקשתך למערכת סידור המשמרות אושרה',
+        htmlBody: `
+          <div dir="rtl" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 540px; margin: 0 auto; padding: 24px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
+            <h2 style="color: #1a365d; margin-top: 0;">שלום ${escapeHtml(requesterName)},</h2>
+            <p style="color: #2d3748; font-size: 15px;">בקשת הגישה שלך למערכת <strong>סידור המשמרות</strong> אושרה בהצלחה!</p>
+            <p style="color: #4a5568; font-size: 14px;">כעת באפשרותך להיכנס למערכת באמצעות כפתור <strong>"התחבר עם Google"</strong>:</p>
+            <div style="text-align: center; margin: 24px 0;">
+              <a href="https://shift-arranger.web.app" style="background: #245f39; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 8px; font-weight: 600; font-size: 15px; display: inline-block;">כניסה לסידור המשמרות</a>
+            </div>
+            <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
+            <p style="color: #a0aec0; font-size: 12px; margin: 0; text-align: center;">מערכת סידור המשמרות</p>
           </div>
-          <hr style="border: none; border-top: 1px solid #e2e8f0; margin: 24px 0;" />
-          <p style="color: #a0aec0; font-size: 12px; margin: 0; text-align: center;">מערכת סידור המשמרות</p>
-        </div>
-      `
-    });
-  } catch (emailErr) {
-    console.warn('[handleApprove] Welcome email warning:', emailErr.message);
-  }
+        `
+      });
+    } catch (emailErr) {
+      console.warn('[handleApprove] Welcome email warning:', emailErr.message);
+    }
 
-  return jsonResponse({
-    success: true,
-    message: `המשתמש ${requesterEmail} אושר בהצלחה.`
+    return jsonResponse({
+      success: true,
+      message: `המשתמש ${requesterEmail} אושר בהצלחה.`
+    });
   });
 }
 

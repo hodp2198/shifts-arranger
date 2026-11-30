@@ -27,6 +27,9 @@ const server = http.createServer((req, res) => {
   if (pathname === '/' || pathname === '/fairness' || pathname === '/fairness/') {
     pathname = '/index.html';
   }
+  if (pathname === '/approve-access' || pathname === '/approve-access/') {
+    pathname = '/approve-access.html';
+  }
 
   const filePath = path.join(ROOT_DIR, pathname);
 

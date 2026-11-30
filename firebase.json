@@ -14,6 +14,10 @@
       {
         "source": "/fairness",
         "destination": "/index.html"
+      },
+      {
+        "source": "/approve-access",
+        "destination": "/approve-access.html"
       }
     ],
     "headers": [
