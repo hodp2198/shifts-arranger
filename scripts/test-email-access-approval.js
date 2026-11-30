@@ -312,6 +312,30 @@ async function runEmailAccessApprovalTests() {
       postData: { contents: JSON.stringify({ action: 'approve', requestId: requesterReqId, token: extractedToken, idToken: adminJwt }) }
     });
     assert.strictEqual(dupApprove.alreadyApproved, true);
+
+    // Step I: Verify retry succeeds if Auth provisioning succeeded but Firestore update previously failed
+    const retryEmail = 'retryworker@example.com';
+    const retryReqId = computeExpectedRequestId(retryEmail);
+    firestoreDocs.set(retryReqId, {
+      fields: {
+        status: { stringValue: 'pending' },
+        email: { stringValue: retryEmail },
+        name: { stringValue: 'Retry Worker' },
+        notificationSent: { booleanValue: true },
+        approvalTokenHash: { stringValue: computeSha256Hex('retry-token-123') },
+        approvalTokenExpiresAt: { timestampValue: new Date(Date.now() + 72 * 60 * 60 * 1000).toISOString() },
+        approvalTokenUsed: { booleanValue: false }
+      }
+    });
+
+    // Simulate user already existing in Firebase Auth (provisioning returns EMAIL_EXISTS)
+    provisionedUsers.push(retryEmail); // Mark as already in Auth
+    const retryAttemptRes = sandbox.doPost({
+      postData: { contents: JSON.stringify({ action: 'approve', requestId: retryReqId, token: 'retry-token-123', idToken: adminJwt }) }
+    });
+    assert.strictEqual(retryAttemptRes.success, true, 'Retry must succeed even if user already exists in Firebase Auth');
+    assert.strictEqual(firestoreDocs.get(retryReqId).fields.status.stringValue, 'approved');
+    assert.strictEqual(firestoreDocs.get(retryReqId).fields.approvalTokenUsed.booleanValue, true);
   });
 
   // -------------------------------------------------------------
