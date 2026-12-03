@@ -113,11 +113,6 @@
       && hasFlag(event, flags.EREV)
       && hasFlag(event, flags.LIGHT_CANDLES)
     );
-    const isFridayDerivedChagEve = event => (
-      hasFlag(event, flags.CHOL_HAMOED)
-      && hasFlag(event, flags.LIGHT_CANDLES)
-      && /Hoshana Raba|הושענא רבה|Pesach VI|פסח ו/i.test(getEventText(event))
-    );
 
     const isTishaBAv = event => /Tish'?a B'?Av|תשעה באב/i.test(getEventText(event));
     const informationalEventPriority = event => {
@@ -149,20 +144,10 @@
       return calendarDebug(date, events, { status: "holidayEve", isWorkday: false, reason: "ערב חג", title: getDesc(nextDayJewishHoliday) }, helpers);
     }
 
-    if (!todayIsRestrictiveJewishHoliday && dayIndex === 4) {
-      const nextDayHolidayEve = nextDayEvents.find(isRestrictiveExplicitEve);
-      if (nextDayHolidayEve) {
-        return calendarDebug(date, events, { status: "holidayEve", isWorkday: false, reason: "ערב חג", title: getDesc(nextDayHolidayEve) }, helpers);
-      }
-
-      if (nextDayEvents.some(isFridayDerivedChagEve)) {
-        const saturdayEvents = getHebcalEvents(addDays(date, 2), state, helpers);
-        const saturdayJewishHoliday = saturdayEvents.find(isRestrictiveJewishHoliday);
-        if (saturdayJewishHoliday) {
-          return calendarDebug(date, events, { status: "holidayEve", isWorkday: false, reason: "ערב חג", title: getDesc(saturdayJewishHoliday) }, helpers);
-        }
-      }
-    }
+    // KD-1 (business decision, Phase 7): a Thursday whose Friday is a holiday eve (erev chag, Hoshana Raba,
+    // Pesach VI) is a normal working night: its shift serves Friday morning's deliveries, exactly like a
+    // regular Friday before Shabbat. Friday itself stays closed. (A Thursday whose Friday IS a holiday is
+    // still closed above, because Friday then has no deliveries.)
 
     const holiday = events.find(isRestrictiveHoliday);
     if (holiday) {

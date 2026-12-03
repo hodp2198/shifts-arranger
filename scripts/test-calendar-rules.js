@@ -353,28 +353,27 @@ test("4.3 Consecutive restrictive holidays (Rosh Hashana I -> II and generic pai
   }
 });
 
-test("4.4 Thursday-to-Friday lookahead closes Thu for Friday Erev Chag AND Friday Hoshana Raba / Pesach VI", () => {
-  // Thu before Fri Erev Rosh Hashana
-  const thuBeforeRH = evaluateDate(2026, 9, 10);
-  assert.strictEqual(thuBeforeRH.status, "holidayEve");
-  assert.strictEqual(thuBeforeRH.isWorkday, false);
+test("4.4 KD-1 (business decision, Phase 7): Thursday before a Friday holiday eve is a working night; Friday stays closed", () => {
+  // The Thursday night shift serves Friday morning's deliveries, exactly like a regular Friday before Shabbat.
+  for (const [year, month, day, label] of [
+    [2026, 9, 10, "Fri Erev Rosh Hashana"],
+    [2026, 9, 24, "Fri Erev Sukkot"],
+    [2026, 10, 1, "Fri Hoshana Raba -> Sat Shmini Atzeret"],
+    [2025, 4, 17, "Fri Pesach VI -> Sat Pesach VII"],
+    [2028, 9, 28, "Fri Erev Yom Kippur"],
+    [2029, 3, 29, "Fri Erev Pesach"]
+  ]) {
+    const thursday = evaluateDate(year, month, day);
+    assert.strictEqual(thursday.isWorkday, true, `Thu before ${label} is a working night`);
+    assert.notStrictEqual(thursday.status, "holidayEve", `Thu before ${label} is not a holiday eve`);
+  }
+  // The Fridays themselves remain closed (holiday eve / chol hamoed eve).
+  assert.strictEqual(evaluateDate(2026, 9, 11).isWorkday, false, "Fri Erev Rosh Hashana stays closed");
+  assert.strictEqual(evaluateDate(2026, 10, 2).isWorkday, false, "Fri Hoshana Raba stays closed");
 
-  // Thu before Fri Erev Sukkot
-  const thuBeforeSukkot = evaluateDate(2026, 9, 24);
-  assert.strictEqual(thuBeforeSukkot.status, "holidayEve");
-  assert.strictEqual(thuBeforeSukkot.isWorkday, false);
-
-  // Thu before Fri Hoshana Raba -> Sat Shmini Atzeret (2026-10-01 -> 2026-10-02 -> 2026-10-03)
-  const thuBeforeHoshana = evaluateDate(2026, 10, 1);
-  assert.strictEqual(thuBeforeHoshana.status, "holidayEve");
-  assert.strictEqual(thuBeforeHoshana.isWorkday, false);
-  assert.strictEqual(calendarRules.holidayClosedReason(thuBeforeHoshana), "ערב שמיני עצרת אין משמרת");
-
-  // Thu before Fri Pesach VI -> Sat Pesach VII (2025-04-17 -> 2025-04-18 -> 2025-04-19)
-  const thuBeforePesachVI = evaluateDate(2025, 4, 17);
-  assert.strictEqual(thuBeforePesachVI.status, "holidayEve");
-  assert.strictEqual(thuBeforePesachVI.isWorkday, false);
-  assert.strictEqual(calendarRules.holidayClosedReason(thuBeforePesachVI), "ערב שביעי של פסח אין משמרת");
+  // A Thursday whose Friday IS a holiday (no deliveries on Friday) stays closed: Thu 2027-06-10 -> Fri Shavuot.
+  const thuBeforeFridayShavuot = evaluateDate(2027, 6, 10);
+  assert.strictEqual(thuBeforeFridayShavuot.isWorkday, false);
 
   // Thu before Fri Hanukkah 1st Candle stays open!
   assert.strictEqual(evaluateDate(2026, 12, 3).isWorkday, true);

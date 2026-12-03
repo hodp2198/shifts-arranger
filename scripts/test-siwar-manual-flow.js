@@ -1,19 +1,92 @@
+// Self-contained: starts its own local server (isolated development mode, no emulator, no production
+// access), finds Chrome, uses a fresh temporary browser profile and writes screenshots to a temporary
+// folder. Nothing is written outside the system temp folder; the profile is removed at the end.
+//   CHROME_PATH            optional: path to Chrome/Chromium if it is not in a standard location
+//   MANUAL_FLOW_PORT       optional: local server port (default 5510)
+//   MANUAL_FLOW_CDP_PORT   optional: Chrome debugging port (default 9250)
 const { spawn } = require('child_process');
 const path = require('path');
 const assert = require('assert');
 const fs = require('fs');
+const os = require('os');
 
-const CHROME_PATH = 'C:\\Users\\hodp2\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe';
-const PROFILE_DIR = 'C:\\Users\\hodp2\\AppData\\Local\\Temp\\chrome-siwar-verify-profile';
-const ARTIFACT_DIR = 'C:\\Users\\hodp2\\.gemini\\antigravity\\brain\\0adef3ca-93fe-4543-bfe7-9b411c97a1de';
-const CDP_PORT = 9250;
+const ROOT_DIR = path.resolve(__dirname, '..');
+const SERVER_PORT = Number(process.env.MANUAL_FLOW_PORT) || 5510;
+const CDP_PORT = Number(process.env.MANUAL_FLOW_CDP_PORT) || 9250;
+const APP_URL = `http://localhost:${SERVER_PORT}/?dev=true`;
+const PROFILE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'shift-arranger-manual-flow-profile-'));
+const ARTIFACT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'shift-arranger-manual-flow-screenshots-'));
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    process.env.PROGRAMFILES && path.join(process.env.PROGRAMFILES, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    process.env['PROGRAMFILES(X86)'] && path.join(process.env['PROGRAMFILES(X86)'], 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser'
+  ].filter(Boolean);
+  const found = candidates.find(candidate => fs.existsSync(candidate));
+  if (!found) throw new Error('Chrome was not found. Set CHROME_PATH to the Chrome/Chromium executable.');
+  return found;
+}
+
+async function waitUntil(check, label, timeoutMs = 15000) {
+  const end = Date.now() + timeoutMs;
+  let lastError = null;
+  while (Date.now() < end) {
+    try {
+      if (await check()) return;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise(r => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for ${label}${lastError ? `: ${lastError.message}` : ''}`);
+}
+
+// The project's own development server (same routes as Firebase Hosting), on a test port.
+async function startServer() {
+  const server = spawn(process.execPath, [path.join(ROOT_DIR, 'scripts', 'dev-server.js')], {
+    cwd: ROOT_DIR,
+    env: { ...process.env, PORT: String(SERVER_PORT) },
+    stdio: 'ignore'
+  });
+  let exited = false;
+  server.on('exit', () => { exited = true; });
+  await waitUntil(async () => {
+    if (exited) throw new Error(`the local server exited (is port ${SERVER_PORT} already in use? set MANUAL_FLOW_PORT)`);
+    const res = await fetch(`http://localhost:${SERVER_PORT}/`);
+    return res.ok;
+  }, 'the local server');
+  return server;
+}
+
+// Signs in with the isolated local login (if not signed in yet) and waits until the workspace is loaded.
+const SIGN_IN_AND_WAIT = `(async () => {
+  const until = async (check, ms) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (check()) return true;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return false;
+  };
+  const hydrated = () => Boolean(document.getElementById('startDate')) && typeof isWorkspaceHydrated !== 'undefined' && isWorkspaceHydrated;
+  await until(() => hydrated() || (document.getElementById('googleLoginBtn') && !document.getElementById('googleLoginBtn').disabled), 15000);
+  if (!hydrated()) document.getElementById('googleLoginBtn')?.click();
+  return until(hydrated, 15000);
+})()`;
 
 async function run() {
   console.log("===============================================================================");
   console.log("STARTING TEST: Siwar Manual Flow, Auto-Participation Activation & Boundaries");
   console.log("===============================================================================\n");
 
-  const chrome = spawn(CHROME_PATH, [
+  const server = await startServer();
+  const chrome = spawn(findChrome(), [
     '--headless=new',
     `--remote-debugging-port=${CDP_PORT}`,
     '--disable-gpu',
@@ -23,9 +96,11 @@ async function run() {
   ]);
 
   try {
-    await new Promise(r => setTimeout(r, 2000));
-    const versionRes = await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`);
-    const versionData = await versionRes.json();
+    let versionData = null;
+    await waitUntil(async () => {
+      versionData = await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).json();
+      return Boolean(versionData?.webSocketDebuggerUrl);
+    }, 'Chrome to start');
     const browserWs = new WebSocket(versionData.webSocketDebuggerUrl);
 
     let msgId = 1;
@@ -52,7 +127,7 @@ async function run() {
       browserWs.onerror = reject;
     });
 
-    const target = await send('Target.createTarget', { url: 'http://localhost:3000/?dev=true' });
+    const target = await send('Target.createTarget', { url: APP_URL });
     const targetId = target.result.targetId;
 
     const pageWsRes = await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`);
@@ -111,12 +186,8 @@ async function run() {
       return outPath;
     }
 
-    // Step 0: Ensure local login
-    await evaluate(`(() => {
-      const loginBtn = document.getElementById('googleLoginBtn');
-      if (loginBtn) loginBtn.click();
-    })()`);
-    await new Promise(r => setTimeout(r, 1200));
+    // Step 0: Ensure local login, then wait until the workspace has loaded
+    assert.strictEqual(await evaluate(SIGN_IN_AND_WAIT), true, "The workspace must load after the local sign-in");
 
     // Step 1: Set schedule dates (1 week starting 01/11/2026) and import constraints
     console.log("--- Step 1: Importing matrix with Siwar unsubmitted ---");
@@ -322,12 +393,8 @@ async function run() {
     await sendPage('Runtime.enable');
     await new Promise(r => setTimeout(r, 1000));
 
-    // Login after reload
-    await evaluate(`(() => {
-      const loginBtn = document.getElementById('googleLoginBtn');
-      if (loginBtn) loginBtn.click();
-    })()`);
-    await new Promise(r => setTimeout(r, 2000));
+    // Login after reload, then wait until the workspace has loaded
+    assert.strictEqual(await evaluate(SIGN_IN_AND_WAIT), true, "The workspace must load again after the reload");
 
     const step6Data = await evaluate(`(() => {
       const siwarCard = document.querySelector('.worker[data-worker="סיוואר"]');
@@ -402,6 +469,10 @@ async function run() {
 
   } finally {
     chrome.kill();
+    server.kill();
+    await new Promise(r => setTimeout(r, 500));
+    try { fs.rmSync(PROFILE_DIR, { recursive: true, force: true }); } catch (_) {}
+    console.log(`Screenshots (temporary): ${ARTIFACT_DIR}`);
   }
 }
 

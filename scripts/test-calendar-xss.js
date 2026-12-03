@@ -321,6 +321,12 @@ async function runTests() {
     const hash = await encodeGzipHashParam('z', compactV2);
     const harness = createDomSandbox({ hash });
     await runPageController(harness);
+    // The #z= payload is unpacked by a gzip stream that runs outside the event loop, so a fixed number of
+    // turns is not always enough: wait (up to 5 s) until the employee list is filled.
+    const deadline = Date.now() + 5000;
+    while (harness.elements.employeeSelect.children.length < 3 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
 
     const options = harness.elements.employeeSelect.children;
     assert.equal(options.length, 3);

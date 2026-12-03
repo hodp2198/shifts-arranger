@@ -27,13 +27,12 @@
  *
  * Synthetic data only. No network: the data services are in-memory fakes.
  *
- * Known issues in OTHER suites (documented here, those files intentionally left unchanged):
- *   PE-6: scripts/test-siwar-manual-flow.js fails at step 1 ("Cannot set properties of null (setting
- *         'value')": the #startDate field is not on the page after the script's local sign-in step). It
- *         fails identically on commit 0ec8401, before Phase 6. The script also depends on a fixed local
- *         Chrome path and writes screenshots to a folder outside this project.
- *   PE-4 (see scripts/test-calendar-sync.js): scripts/test-calendar-xss.js test 4 is timing-dependent and
- *         fails intermittently (it passed on a rerun during Phase 6); unrelated to this phase.
+ * Issues in OTHER suites noted in Phase 6, fixed in Phase 7:
+ *   PE-6: scripts/test-siwar-manual-flow.js needed a server already running and a fixed Chrome path.
+ *         It now starts its own local server, finds Chrome, waits for sign-in to finish, and keeps its
+ *         browser profile and screenshots in temporary folders.
+ *   PE-4 (see scripts/test-calendar-sync.js): scripts/test-calendar-xss.js test 4 now polls instead of
+ *         waiting a fixed time.
  *
  * Changed expectations in two existing suites (Phase 6 E–F, approved behavior):
  *   - test-local-isolation.js test 3 now loads the workspace before saving (a save without a load is

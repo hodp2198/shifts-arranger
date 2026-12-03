@@ -37,11 +37,7 @@ function test(category, name, fn, options = {}) {
   tests.push({ category, name, fn, knownIssue: options.knownIssue || null });
 }
 
-const KNOWN_ISSUES = {
-  "KI-1": "Saturday→Sunday consecutive shifts across a week boundary are not avoided (within-week consecutive shifts are).",
-  "KI-4": "A satisfied forced one-time slot rule emits a false warning that the worker is 'blocked by constraints' when the worker is at their weekly max.",
-  "KD-1": "Calendar discrepancy pending business decision: a Thursday whose Friday is a holiday eve (holiday on Saturday) is closed, while the stated delivery rules imply it is a working day."
-};
+const KNOWN_ISSUES = {};
 
 // Confirmed business rules (decided by the owner; mandatory tests):
 //   KD-2 (confirmed): a one-time 'X יכול רק ביום Y' note applies to the ENTIRE scheduling period —
@@ -54,6 +50,13 @@ const KNOWN_ISSUES = {
 //   KI-3 (fixed): a one-time 'X רק אם חסר ביום ...' note was read as 'available only' (the word 'רק'),
 //   so no backup rule was created and X was fully blocked (or, if X had submitted, pinned to that day).
 //   'רק אם חסר' must behave exactly like 'אם חסר'.
+//   KI-1 (fixed, Phase 7): the preference against consecutive shifts now also applies across a week
+//   boundary (Saturday → Sunday), with the same weights; it stays a preference, not a restriction.
+//   KI-4 (fixed, Phase 7): optimisation could move a worker off a mandatory one-time shift to another day
+//   of the same week; the rule then failed at the weekly maximum with a misleading 'blocked by
+//   constraints' warning. The other, non-mandatory shift is now handed to a valid replacement.
+//   KD-1 (decided, Phase 7): a Thursday whose Friday is a holiday eve is a normal working night (Friday
+//   morning has deliveries, like a regular Friday before Shabbat); Friday itself stays closed.
 
 // ---------------------------------------------------------------------------
 // Synthetic fixtures
@@ -460,7 +463,7 @@ test("SOFT", "No Saturday→Sunday consecutive shifts across the week boundary w
     }
   }
   assert.deepStrictEqual(found, []);
-}, { knownIssue: "KI-1" });
+});
 
 // ---------------------------------------------------------------------------
 // CALENDAR / delivery-day rules
@@ -518,17 +521,16 @@ test("CALENDAR", "Friday is never a schedule day and never assigned", async () =
   assert.ok(rows.every(row => new Date(`${row.iso}T12:00:00`).getDay() !== 5));
 });
 
-test("CALENDAR", "Delivery rules hold for every schedule day 2026–2035, except the documented KD-1 pattern", () => {
+test("CALENDAR", "Delivery rules hold for every schedule day 2026–2035 (KD-1 decided: no exceptions)", () => {
   const { checked, mismatches } = calendarScan(2026, 2035);
   assert.ok(checked > 3000);
-  const other = mismatches.filter(mismatch => !isThursdayBeforeFridayEve(mismatch));
-  assert.deepStrictEqual(other, []);
+  assert.deepStrictEqual(mismatches, []);
 });
 
 test("CALENDAR", "Thursday before a Friday holiday eve (holiday on Saturday) is a working day per the stated delivery rules", () => {
   const { mismatches } = calendarScan(2026, 2035);
   assert.deepStrictEqual(mismatches.filter(isThursdayBeforeFridayEve).map(mismatch => mismatch.iso), []);
-}, { knownIssue: "KD-1" });
+});
 
 test("CALENDAR", "Concrete delivery-rule examples (Rosh Hashana 2026, Yom Kippur 2026, Shavuot 2029, Yom HaAtzmaut 2026)", () => {
   const engine = createEngine({ seed: 1 });
@@ -538,7 +540,9 @@ test("CALENDAR", "Concrete delivery-rule examples (Rosh Hashana 2026, Yom Kippur
     return day.closed ? "closed" : "open";
   };
   // Rosh Hashana 12–13.9.2026 (Sat–Sun)
-  // (Thu 10.9.2026 is a KD-1 date and is intentionally not asserted here.)
+  assert.strictEqual(status("2026-09-06", "2026-09-10"), "open", "Thu before Fri Erev RH: Friday morning has deliveries (KD-1)");
+  // Friday 11.9 itself is never a scheduled night (Fridays are not part of the schedule), so it stays closed.
+  assert.ok(!engine.days().some(item => item.iso === "2026-09-11"), "Fri Erev RH is not a scheduled night");
   assert.strictEqual(status("2026-09-06", "2026-09-12"), "closed", "Sat RH day 1: next day is RH day 2 (no deliveries)");
   assert.strictEqual(status("2026-09-13", "2026-09-13"), "open", "Sun RH day 2: Monday has deliveries");
   // Yom Kippur 21.9.2026 (Mon)
@@ -666,7 +670,31 @@ test("ONE-TIME", "A satisfied forced slot rule produces no false 'blocked by con
   const { rows, result } = await oneTimeRun(1, "פז נייט 2 יום שלישי 3.11", { pazMax: 1 });
   assert.strictEqual(rows.find(row => row.iso === TUESDAY_WEEK0).second, "פז");
   assert.deepStrictEqual(result.warnings.filter(warning => warning.includes("פז") && warning.includes("החריג המחייב לא שובץ")), []);
-}, { knownIssue: "KI-4" });
+});
+
+test("ONE-TIME", "A mandatory shift is kept within the weekly maximum on every seed (KI-4)", async () => {
+  const pazWeekCounts = schedule => [...weeklyCounts(schedule)].filter(([key]) => key.startsWith("פז|")).map(([, count]) => count);
+  for (const seed of SEEDS) {
+    const { rows, result } = await oneTimeRun(seed, "פז נייט 2 יום שלישי 3.11", { pazMax: 1 });
+    assert.strictEqual(rows.find(row => row.iso === TUESDAY_WEEK0).second, "פז", `seed ${seed}: mandatory shift kept`);
+    assert.ok(pazWeekCounts(result.schedule).every(count => count <= 1), `seed ${seed}: maximum 1 kept`);
+    assert.deepStrictEqual(result.warnings.filter(warning => warning.includes("פז") && warning.includes("החריג המחייב")), [], `seed ${seed}`);
+  }
+});
+
+test("ONE-TIME", "A mandatory shift that truly cannot be met still warns, with the matching existing message (KI-4)", async () => {
+  // Blocked that day by a one-time note: the constraints message.
+  const blocked = await oneTimeRun(1, "פז לא יכול יום שלישי 3.11\nפז נייט 2 יום שלישי 3.11");
+  assert.notStrictEqual(blocked.rows.find(row => row.iso === TUESDAY_WEEK0).second, "פז");
+  assert.ok(blocked.result.warnings.some(warning => warning.includes("פז חסום/ה לפי האילוצים ולכן החריג המחייב לא שובץ")));
+  // Two mandatory shifts in one week with a weekly maximum of 1: one cannot be met. A mandatory shift is never
+  // handed over, the maximum is kept, and the message is 'no valid place', never 'blocked by constraints'.
+  const { result } = await oneTimeRun(1, "פז נייט 2 יום שלישי 3.11\nפז נייט 1 יום רביעי 4.11", { pazMax: 1 });
+  const pazCounts = [...weeklyCounts(result.schedule)].filter(([key]) => key.startsWith("פז|")).map(([, count]) => count);
+  assert.ok(pazCounts.every(count => count <= 1), "maximum kept");
+  assert.ok(!result.warnings.some(warning => warning.includes("פז חסום/ה לפי האילוצים")), "no false 'blocked by constraints'");
+  assert.ok(result.warnings.some(warning => warning.includes("פז לא שובץ/ה בחריג המחייב כי אין מקום תקין במשמרת")), "the unmet rule is reported");
+});
 
 test("ONE-TIME", "'לא יכול' blocks the worker on that day even though they submitted it", async () => {
   for (const seed of SEEDS.slice(0, 10)) {

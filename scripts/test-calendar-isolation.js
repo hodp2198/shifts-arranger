@@ -6,6 +6,13 @@ const vm = require('node:vm');
 const { pathToFileURL } = require('node:url');
 const root = path.resolve(__dirname, '..');
 
+// The page scripts are run with dynamic import() inside node:vm, which Node allows only with
+// --experimental-vm-modules. Without the flag this test re-runs itself with it, so a plain
+// `node scripts/test-calendar-isolation.js` works.
+const VM_MODULES_FLAG = '--experimental-vm-modules';
+const hasVmModules = process.execArgv.includes(VM_MODULES_FLAG)
+  || (process.env.NODE_OPTIONS || '').split(/\s+/).includes(VM_MODULES_FLAG);
+
 async function main() {
   const isolation = await import('../src/calendarIsolation.js');
   const html = fs.readFileSync(path.join(root, 'employee-calendar.html'), 'utf8');
@@ -311,4 +318,11 @@ async function main() {
   delete global.window;
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1; });
+if (hasVmModules) {
+  main().catch(error => { console.error(error); process.exitCode = 1; });
+} else {
+  const { spawnSync } = require('node:child_process');
+  const child = spawnSync(process.execPath, [...process.execArgv, VM_MODULES_FLAG, __filename, ...process.argv.slice(2)], { stdio: 'inherit' });
+  if (child.error) console.error(child.error);
+  process.exitCode = child.status ?? 1;
+}

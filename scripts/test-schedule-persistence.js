@@ -469,7 +469,9 @@ const WARNING_SCENARIOS = [
   {
     name: "one-time notes: forced, unrecognized, conflicting",
     count: 5, min: 1, max: 2,
-    oneTimeRules: "אורן חייב נייט 1 ביום שלישי 3.11\nזיו חייב נייט 1\nגלעד לא יכול יום שלישי 3.11",
+    // Phase 7 (KI-4): אורן's rule used to fail only because of KI-4 and is now honoured; the warning comes
+    // from a rule that truly cannot be met (גלעד is blocked that day).
+    oneTimeRules: "אורן חייב נייט 1 ביום שלישי 3.11\nזיו חייב נייט 1\nגלעד לא יכול יום שלישי 3.11\nגלעד חייב נייט 2 ביום שלישי 3.11",
     mustInclude: ["לא זוהה אילוץ חד פעמי", "החריג המחייב לא שובץ"]
   },
   { name: "N2-only workers leave N1 empty", count: 2, min: 0, max: 6, allNight2: true, mustInclude: ["נשארה משבצת חסרה"] }
@@ -583,15 +585,92 @@ test("Restore: manual replacement candidates respect one-time notes; restoring c
   assert.strictEqual(engine.state.restoredScheduleInputsChanged, false);
 });
 
-// Known pre-existing issues — documented only, NOT fixed in this phase -----
-//   PE-1: a manual edit (or smart alternative) recomputes the warnings with collectFinalWarnings(),
-//         dropping generation-time warnings such as "לא זוהה אילוץ חד פעמי" and
-//         "החריג המחייב לא שובץ". Behavior of the code before Phase 4, verified on a copy of it.
-//         Phase 4 only restores exactly what was shown, so this loss is neither fixed nor worsened.
-//   PE-2: 'הצג סידור רשמי' (handleViewOfficialSchedule) rebuilds the official schedule from
-//         getAllWorkersData() without applying the one-time notes, so its replacement panels can
-//         suggest a worker blocked that day by a one-time note. The restore path got this fix in
-//         Phase 4; the official-schedule view is unchanged.
+// Fixed in Phase 7 ----------------------------------------------------------
+// PE-1: a manual edit (or smart alternative) used to recompute the warnings with collectFinalWarnings()
+//       only, dropping input warnings such as "לא זוהה אילוץ חד פעמי" and unmet mandatory shifts.
+test("PE-1: input warnings survive manual edits and reloads; an unmet mandatory shift is re-checked after an edit", async () => {
+  const first = await warningSession(WARNING_SCENARIOS[3]);
+  const has = (engine, text) => engine.state.currentWarnings.some(warning => warning.includes(text));
+  const UNRECOGNIZED = "לא זוהה אילוץ חד פעמי";
+  const GILAD_UNMET = "גלעד חסום/ה לפי האילוצים ולכן החריג המחייב לא שובץ";
+  assert.ok(has(first.engine, UNRECOGNIZED) && has(first.engine, GILAD_UNMET), "scenario produces both warnings");
+  // An edit on an unrelated day keeps both.
+  await applyManualEdit(first.engine, "2026-11-09", "הילה", "זיו");
+  assert.ok(has(first.engine, UNRECOGNIZED), "input warning kept after a manual edit");
+  assert.ok(has(first.engine, GILAD_UNMET), "unmet mandatory shift still reported");
+  assert.strictEqual(new Set(first.engine.state.currentWarnings).size, first.engine.state.currentWarnings.length, "no duplicates");
+  // After a reload, a further edit still keeps the input warning (saved with the snapshot).
+  const { engine } = await reopen(first.store, first.uid);
+  assert.ok(Array.isArray(committedSnapshot(first.store, first.uid).inputWarnings), "input warnings saved with the snapshot");
+  await applyManualEdit(engine, "2026-11-10", "הילה", "זיו");
+  assert.ok(has(engine, UNRECOGNIZED), "input warning kept after reload + edit");
+  // The manager puts גלעד on Tuesday night 2 by hand: the mandatory-shift warning goes, the input warning stays.
+  const tuesday = rowsOf(engine).find(row => row.iso === TUESDAY_WEEK0);
+  const partner = [tuesday.first, tuesday.second, ...NAMES].find(name => name && name !== "גלעד");
+  await applyManualEdit(engine, TUESDAY_WEEK0, partner, "גלעד");
+  assert.strictEqual(rowsOf(engine).find(row => row.iso === TUESDAY_WEEK0).second, "גלעד");
+  assert.ok(!engine.state.currentWarnings.some(warning => warning.startsWith("גלעד") && warning.includes("החריג המחייב")), "satisfied rule no longer warned");
+  assert.ok(has(engine, UNRECOGNIZED), "input warning still kept");
+  // A smart alternative also keeps the input warning.
+  const [c, d] = otherPair(engine, "2026-11-11");
+  await applyAlternative(engine, "2026-11-11", c, d);
+  assert.ok(has(engine, UNRECOGNIZED), "input warning kept after a smart alternative");
+});
+
+// PE-2: 'הצג סידור רשמי' used to rebuild the official schedule without the one-time notes, so its
+//       replacement panels could offer a worker a one-time note blocks on that day.
+test("PE-2: 'הצג סידור רשמי' replacement candidates respect one-time notes", async () => {
+  const scenario = {
+    name: "one-time notes incl. 'יכול רק'", count: 6, min: 1, max: 3,
+    oneTimeRules: "גלעד לא יכול יום שלישי 3.11\nהילה יכול רק ביום רביעי 4.11"
+  };
+  const { engine, ctx } = await warningSession(scenario);
+  ctx.officialDocs = ctx.officialSaves;
+  await engine.trigger("saveOfficialSchedule");
+  assert.strictEqual(ctx.officialSaves.length, 1);
+  await engine.trigger("resetManualOverrides");
+  await engine.trigger("viewOfficialSchedule");
+  assert.deepStrictEqual(liveAssignments(engine).map(item => [item.iso, item.slot1, item.slot2]),
+    ctx.officialSaves[0].assignments.map(item => [item.iso, item.slot1, item.slot2]), "official schedule displayed");
+  const candidates = replacementCandidates(engine);
+  assert.ok(Object.keys(candidates).length > 0, "replacement panels shown");
+  for (const [iso, { n1, n2 }] of Object.entries(candidates)) {
+    if (iso === TUESDAY_WEEK0) assert.ok(!n1.includes("גלעד") && !n2.includes("גלעד"), "'לא יכול' blocks the worker on that day");
+    if (iso !== "2026-11-04") assert.ok(!n1.includes("הילה") && !n2.includes("הילה"), `'יכול רק' blocks the worker on ${iso}`);
+  }
+});
+
+// PE-3: a calendar link created earlier stayed on screen after the schedule changed, so the manager
+//       could share a link that no longer matched the displayed schedule.
+test("PE-3: the calendar link on screen is cleared whenever the displayed schedule changes", async () => {
+  const { engine, ctx } = await firstSession({ seed: 17 });
+  const link = () => engine.element("calendarExportLink").value;
+  const makeLink = async () => {
+    await engine.trigger("calendarExportLinkButton");
+    assert.ok(link().startsWith("http"), "a link is shown");
+  };
+  await makeLink();
+  const [a, b] = otherPair(engine, TUESDAY_WEEK0);
+  await applyManualEdit(engine, TUESDAY_WEEK0, a, b);
+  assert.strictEqual(link(), "", "cleared after a manual edit");
+  await makeLink();
+  const [c, d] = otherPair(engine, "2026-11-10");
+  await applyAlternative(engine, "2026-11-10", c, d);
+  assert.strictEqual(link(), "", "cleared after a smart alternative");
+  await makeLink();
+  await refreshWeek(engine, 0);
+  assert.strictEqual(link(), "", "cleared after 'רענן שבוע'");
+  await makeLink();
+  await engine.trigger("buildSchedule");
+  assert.strictEqual(link(), "", "cleared after 'צור סידור'");
+  await engine.trigger("saveOfficialSchedule");
+  ctx.officialDocs = ctx.officialSaves;
+  await applyManualEdit(engine, TUESDAY_WEEK0, a, b);
+  await makeLink();
+  await engine.trigger("viewOfficialSchedule");
+  assert.strictEqual(link(), "", "cleared after 'הצג סידור רשמי'");
+  assert.strictEqual(engine.element("calendarExportLinkText").textContent, "כאן יופיע קישור לעובדים", "the existing placeholder text is shown");
+});
 
 // Extra --------------------------------------------------------------------
 test("Pending autosave: after every schedule change the committed document already holds the latest schedule", async () => {

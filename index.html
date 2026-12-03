@@ -335,7 +335,11 @@
       // Inputs fingerprint and time of the generation the displayed schedule came from.
       scheduleMeta: null,
       // True when a restored schedule was generated from inputs that have changed since.
-      restoredScheduleInputsChanged: false
+      restoredScheduleInputsChanged: false,
+      // Warnings about the inputs (one-time notes that were not understood, submissions, weeks, calendar)
+      // from the generation the displayed schedule came from. They do not depend on the assignments, so
+      // they stay shown after manual edits (PE-1).
+      scheduleInputWarnings: []
     };
     let isRestoringSchedule = false;
     // Phase 6 (D): official-schedule overlap checks are only trustworthy after the list loaded.
@@ -2433,6 +2437,7 @@
         weekCounts: {},
         slotCounts: { 1: 0, 2: 0 },
         daysByWeek: {},
+        isosByWeek: {}, // calendar day numbers
         preferredHits: 0
       }]));
 
@@ -2448,6 +2453,9 @@
           metric.slotCounts[item.slot] = (metric.slotCounts[item.slot] || 0) + 1;
           if (!metric.daysByWeek[entry.day.week]) metric.daysByWeek[entry.day.week] = [];
           metric.daysByWeek[entry.day.week].push(entry.day.dayIndex);
+          if (!metric.isosByWeek[entry.day.week]) metric.isosByWeek[entry.day.week] = [];
+          const iso = entry.day.iso;
+          metric.isosByWeek[entry.day.week].push(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10)) / 86400000);
           if (item.worker.preferred?.has(entry.day.iso)) metric.preferredHits += 1;
         });
       }
@@ -2469,6 +2477,18 @@
             const gap = days[index] - days[index - 1];
             if (gap === 1) score += 1900;
             else if (gap === 2) score += 600;
+          }
+
+          // KI-1: the same preference across the boundary with the previous week (e.g. Saturday → Sunday),
+          // measured in calendar days, with the same weights. A preference only, never a restriction.
+          if (week > 0) {
+            for (const previousDay of new Set(metric.isosByWeek[week - 1] || [])) {
+              for (const dayNumber of new Set(metric.isosByWeek[week] || [])) {
+                const gap = dayNumber - previousDay;
+                if (gap === 1) score += 1900;
+                else if (gap === 2) score += 600;
+              }
+            }
           }
         }
 
@@ -2873,16 +2893,54 @@
       }
     }
 
-    function placeForcedWorker(entry, worker, slot, warnings) {
-      if (!entry || entry.closed || !worker) return false;
-      if (!canAssign(worker, entry.day, slot)) {
-        warnings.push(`${entry.day.dayName} ${displayDate(entry.day.date)}: ${worker.name} חסום/ה לפי האילוצים ולכן החריג המחייב לא שובץ.`);
-        return false;
+    // KI-4: the optimisation passes may move a worker off their mandatory day to another day of the same
+    // week. Their weekly maximum is then used up by that other, non-mandatory shift. To honour the mandatory
+    // shift without exceeding the maximum, that other shift is handed to a valid replacement (one under
+    // their own maximum). Returns false (nothing changed) when no replacement exists.
+    function freeWeeklyShiftForForcedRule(schedule, workers, rules, worker, day) {
+      const isForced = (entry, slot) => rules.some(rule => (
+        !rule.backup && rule.worker.name === worker.name && rule.iso === entry.day.iso && (!rule.slot || rule.slot === slot)
+      ));
+      const options = (schedule[day.week] || [])
+        .filter(entry => !entry.closed && entry.day.iso !== day.iso)
+        .flatMap(entry => [{ entry, key: "first", slot: 1 }, { entry, key: "second", slot: 2 }])
+        .filter(option => option.entry[option.key]?.name === worker.name && !isForced(option.entry, option.slot))
+        .sort((a, b) => Number(Boolean(worker.preferred?.has(a.entry.day.iso))) - Number(Boolean(worker.preferred?.has(b.entry.day.iso))));
+      for (const option of options) {
+        const otherName = option.slot === 1 ? option.entry.second?.name : option.entry.first?.name;
+        const replacement = workers
+          .filter(candidate => candidate.name !== worker.name && candidate.name !== otherName)
+          .filter(candidate => (candidate.weekCounts[day.week] || 0) < candidate.max)
+          .filter(candidate => canWorkSlot(candidate, option.entry.day, option.slot, option.entry))
+          .sort((a, b) => workerScore(a, option.entry.day, option.slot) - workerScore(b, option.entry.day, option.slot))[0] || null;
+        if (!replacement) continue;
+        unassign(worker, option.entry.day, option.slot);
+        option.entry[option.key] = replacement;
+        assign(replacement, option.entry.day, option.slot);
+        return true;
       }
+      return false;
+    }
 
+    function placeForcedWorker(entry, worker, slot, warnings, context = null) {
+      if (!entry || entry.closed || !worker) return false;
       const key = slot === 1 ? "first" : "second";
       const otherKey = slot === 1 ? "second" : "first";
+      // Already in the required shift: the rule is satisfied (no warning).
       if (entry[key]?.name === worker.name) return true;
+      // Already working that day in the other shift: moving does not change the weekly count.
+      const alreadyThatDay = entry[otherKey]?.name === worker.name;
+      if (!canAssign(worker, entry.day, slot, { allowOverMax: alreadyThatDay })) {
+        const blockedByConstraints = !canAssign(worker, entry.day, slot, { allowOverMax: true });
+        const freed = !blockedByConstraints && context
+          && freeWeeklyShiftForForcedRule(context.schedule, context.workers, context.rules, worker, entry.day);
+        if (!freed) {
+          warnings.push(blockedByConstraints
+            ? `${entry.day.dayName} ${displayDate(entry.day.date)}: ${worker.name} חסום/ה לפי האילוצים ולכן החריג המחייב לא שובץ.`
+            : `${entry.day.dayName} ${displayDate(entry.day.date)}: ${worker.name} לא שובץ/ה בחריג המחייב כי אין מקום תקין במשמרת.`);
+          return false;
+        }
+      }
 
       if (entry[otherKey]?.name === worker.name) {
         unassign(entry[otherKey], entry.day, slot === 1 ? 2 : 1);
@@ -2897,6 +2955,7 @@
 
     function enforceOneTimeRules(schedule, workers, rules, warnings) {
       const entriesByIso = new Map(Object.values(schedule).flat().map(entry => [entry.day.iso, entry]));
+      const context = { schedule, workers, rules };
       rebuildWorkerStats(schedule, workers);
 
       for (const rule of rules.filter(item => !item.backup)) {
@@ -2904,16 +2963,22 @@
         if (!entry || entry.closed) continue;
 
         if (rule.slot) {
-          placeForcedWorker(entry, rule.worker, rule.slot, warnings);
+          placeForcedWorker(entry, rule.worker, rule.slot, warnings, context);
           continue;
         }
 
         if (entry.first?.name === rule.worker.name || entry.second?.name === rule.worker.name) continue;
         const preferredSlots = entry.second ? [1] : [2, 1];
-        const slot = preferredSlots.find(item => canAssign(rule.worker, entry.day, item)
+        const findSlot = () => preferredSlots.find(item => canAssign(rule.worker, entry.day, item)
           && (item === 1 ? entry.second?.name !== rule.worker.name : entry.first?.name !== rule.worker.name));
+        let slot = findSlot();
+        // At the weekly maximum because of another, non-mandatory shift that week: hand that shift over.
+        if (!slot && preferredSlots.some(item => canAssign(rule.worker, entry.day, item, { allowOverMax: true }))
+          && freeWeeklyShiftForForcedRule(schedule, workers, rules, rule.worker, entry.day)) {
+          slot = findSlot();
+        }
         if (slot) {
-          placeForcedWorker(entry, rule.worker, slot, warnings);
+          placeForcedWorker(entry, rule.worker, slot, warnings, context);
         } else {
           warnings.push(`${entry.day.dayName} ${displayDate(entry.day.date)}: ${rule.worker.name} לא שובץ/ה בחריג המחייב כי אין מקום תקין במשמרת.`);
         }
@@ -3226,6 +3291,38 @@
       return applied;
     }
 
+    // Mandatory one-time rules checked against the schedule as it is now (after manual edits), with the
+    // same messages the generation uses.
+    function collectOneTimeRuleWarnings(schedule, workers) {
+      const warnings = [];
+      const days = getScheduleDays();
+      const entriesByIso = new Map(Object.values(schedule).flat().map(entry => [entry.day.iso, entry]));
+      for (const rule of collectOneTimeRules(workers, days, []).filter(item => !item.backup)) {
+        const entry = entriesByIso.get(rule.iso);
+        if (!entry || entry.closed) continue;
+        const inFirst = entry.first?.name === rule.worker.name;
+        const inSecond = entry.second?.name === rule.worker.name;
+        if (rule.slot ? (rule.slot === 1 ? inFirst : inSecond) : (inFirst || inSecond)) continue;
+        const slots = rule.slot ? [rule.slot] : [1, 2];
+        const blockedByConstraints = !slots.some(slot => canAssign(rule.worker, entry.day, slot, { allowOverMax: true }));
+        warnings.push(rule.slot && blockedByConstraints
+          ? `${entry.day.dayName} ${displayDate(entry.day.date)}: ${rule.worker.name} חסום/ה לפי האילוצים ולכן החריג המחייב לא שובץ.`
+          : `${entry.day.dayName} ${displayDate(entry.day.date)}: ${rule.worker.name} לא שובץ/ה בחריג המחייב כי אין מקום תקין במשמרת.`);
+      }
+      return warnings;
+    }
+
+    // Warnings after a change to the displayed schedule (PE-1): the input warnings of its generation are
+    // kept; everything that depends on the assignments is recalculated.
+    function recalculateScheduleWarnings(schedule, workers) {
+      return [...new Set([
+        ...(state.scheduleInputWarnings || []),
+        ...collectFinalWarnings(schedule, workers),
+        ...collectOneTimeRuleWarnings(schedule, workers),
+        ...collectManualOverrideWarnings(schedule, workers)
+      ])];
+    }
+
     function collectManualOverrideWarnings(schedule, workers) {
       const warnings = [];
       const pairCounts = new Map();
@@ -3349,6 +3446,7 @@
         warnings.push("צריך לפחות שני עובדים מסומנים כדי ליצור סידור. טקסט בתיבה מסמן אוטומטית, אבל אם הורדת סימון ידנית העובד לא ייכנס.");
       }
       addSubmissionWarnings(days, workers, warnings);
+      const inputWarnings = [...new Set(warnings)];
       const auditSchedule = stage => {
         rebuildWorkerStats(schedule, workers);
         return validateSchedule(schedule, workers, stage);
@@ -3484,7 +3582,7 @@
         }
       }
 
-      return { schedule, warnings: [...new Set(warnings)], workers };
+      return { schedule, warnings: [...new Set(warnings)], workers, inputWarnings };
     }
 
     function displayScheduleWorkerName(worker) {
@@ -3528,13 +3626,12 @@
       }
 
       rebuildWorkerStats(schedule, next.workers);
+      if (Array.isArray(next.inputWarnings)) state.scheduleInputWarnings = next.inputWarnings;
       return {
         schedule,
         workers: next.workers,
-        warnings: [
-          ...collectFinalWarnings(schedule, next.workers),
-          ...collectManualOverrideWarnings(schedule, next.workers)
-        ]
+        inputWarnings: next.inputWarnings,
+        warnings: recalculateScheduleWarnings(schedule, next.workers)
       };
     }
 
@@ -3548,14 +3645,14 @@
         warningsEl.innerHTML = warnings.map(w => `<div class="warning-item" style="color:#b00; padding:4px 0;">⚠ ${escapeHtml(w)}</div>`).join("");
         return;
       }
+      // The displayed schedule is changing: a link created before shows the old schedule.
+      clearCalendarExportLink();
+      if (Array.isArray(result.inputWarnings)) state.scheduleInputWarnings = result.inputWarnings;
       if (!existing) markScheduleFreshlyGenerated();
       const appliedManualOverrides = applyManualOverrides(schedule, workers);
       // A restored snapshot already holds the exact warnings shown before (manual edits included).
       if (appliedManualOverrides && !existing?.preserveWarnings) {
-        warnings = [
-          ...collectFinalWarnings(schedule, workers),
-          ...collectManualOverrideWarnings(schedule, workers)
-        ];
+        warnings = recalculateScheduleWarnings(schedule, workers);
       }
       warnings = [...new Set(warnings)];
       state.currentSchedule = schedule;
@@ -4027,6 +4124,7 @@
     }
 
     function clearScheduleSnapshotState() {
+      state.scheduleInputWarnings = [];
       state.scheduleSnapshot = null;
       state.scheduleMeta = null;
       state.restoredScheduleInputsChanged = false;
@@ -4055,6 +4153,7 @@
         days,
         assignments,
         warnings: (state.currentWarnings || []).filter(warning => typeof warning === "string"),
+        inputWarnings: (state.scheduleInputWarnings || []).filter(warning => typeof warning === "string"),
         inputsFingerprint: state.scheduleMeta?.inputsFingerprint || null
       };
     }
@@ -4105,6 +4204,9 @@
       restrictOneTimeOnlyWorkers(workers, days, oneTimeRules);
       rebuildWorkerStats(schedule, workers);
 
+      state.scheduleInputWarnings = Array.isArray(snapshot.inputWarnings)
+        ? snapshot.inputWarnings.filter(warning => typeof warning === "string")
+        : [];
       // Snapshots saved with warnings show exactly those; older snapshots (no field) recompute them.
       const savedWarnings = Array.isArray(snapshot.warnings)
         ? snapshot.warnings.filter(warning => typeof warning === "string")
@@ -4166,6 +4268,16 @@
       } catch (error) {
         calendarExportStatusEl.textContent = "הקישור נוצר. הדפדפן חסם העתקה אוטומטית, אפשר להעתיק מהשדה.";
       }
+    }
+
+    // A calendar link always shows the schedule it was created from. When the displayed schedule changes
+    // (generation, week regeneration, manual edit, smart alternative, official schedule, reset of edits), the
+    // old link is removed from the field, so "copy" / "open" create a new link of the current schedule.
+    function clearCalendarExportLink() {
+      if (calendarExportLinkEl) calendarExportLinkEl.value = "";
+      if (calendarExportLinkTextEl) calendarExportLinkTextEl.textContent = "כאן יופיע קישור לעובדים";
+      calendarExportLinkButtonEl?.classList?.remove("has-link");
+      if (calendarExportStatusEl) calendarExportStatusEl.textContent = "";
     }
 
     function showCalendarExportCopiedStatus() {
@@ -4724,6 +4836,11 @@
           days,
           allWorkers
         );
+        // The one-time notes apply here too (as when a saved schedule is restored), so the replacement
+        // suggestions never offer a worker a one-time note blocks on that day.
+        const oneTimeRules = collectOneTimeRules(workers, days, []);
+        applyOnlyRules(workers, days, oneTimeRules);
+        restrictOneTimeOnlyWorkers(workers, days, oneTimeRules);
 
         rebuildWorkerStats(schedule, workers);
         const warnings = collectFinalWarnings(schedule, workers);
@@ -5221,7 +5338,7 @@
         return;
       }
 
-      state.currentWarnings = collectFinalWarnings(state.currentSchedule, state.currentWorkers);
+      state.currentWarnings = recalculateScheduleWarnings(state.currentSchedule, state.currentWorkers);
       await renderSchedule({
         schedule: state.currentSchedule,
         warnings: state.currentWarnings,

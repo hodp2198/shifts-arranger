@@ -11,14 +11,13 @@
  * collision detection — the official docs leave those last two ambiguous), and Firestore is either
  * the store's isolated localStorage mode or an in-memory optimistic-transaction fake.
  *
- * Known pre-existing issues — documented only, NOT fixed in this phase:
- *   PE-3: after a manual edit (or smart alternative) the calendar-link field keeps the link created
- *         before the edit; "העתק קישור" / "פתח קישור" then share that older link without creating a
- *         new one (copyCalendarExportLink / openCalendarExportLink only create a link when the field
- *         is empty). The older link shows the schedule from before the edit.
- *   PE-4: scripts/test-calendar-xss.js test 4 (#z= gzip payload) is timing-dependent: it waits a fixed
- *         number of event-loop turns and fails intermittently, on the code before Phase 5 as well.
- *   PE-5: scripts/test-calendar-isolation.js needs `node --experimental-vm-modules` to run.
+ * Previously known issues, fixed in Phase 7:
+ *   PE-3: the calendar-link field kept a link created before a schedule change. It is now cleared
+ *         whenever the displayed schedule changes (test in scripts/test-schedule-persistence.js).
+ *         A link already shared still shows the schedule it was created for.
+ *   PE-4: scripts/test-calendar-xss.js test 4 waited a fixed number of event-loop turns; it now polls
+ *         until the page is ready.
+ *   PE-5: scripts/test-calendar-isolation.js re-runs itself with `--experimental-vm-modules` when needed.
  *
  * Remaining concurrency limitations (by design, see the report):
  *   - Google Calendar and Firestore cannot be updated atomically together. A sync re-reads its link
