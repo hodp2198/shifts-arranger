@@ -63,8 +63,9 @@ function getCompiledScripts() {
 ;globalThis.__testBridge = {
   setWorkers(list) { WORKERS = list; },
   getWorkers() { return WORKERS; },
-  setSession(uid, hydrated) { currentAuthUid = uid; isWorkspaceHydrated = hydrated; },
-  getSession() { return { uid: currentAuthUid, hydrated: isWorkspaceHydrated }; },
+  // A hydrated session = a fully loaded workspace, official-schedule list included (as loadUserWorkspace does).
+  setSession(uid, hydrated) { currentAuthUid = uid; isWorkspaceHydrated = hydrated; officialSchedulesLoaded = hydrated; },
+  getSession() { return { uid: currentAuthUid, hydrated: isWorkspaceHydrated, officialSchedulesLoaded }; },
   state
 };`;
   const engine = new vm.Script(loadEngineSource(PROJECT_ROOT) + bridge, { filename: "index.html#inline-engine" });

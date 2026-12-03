@@ -338,6 +338,19 @@
       restoredScheduleInputsChanged: false
     };
     let isRestoringSchedule = false;
+    // Phase 6 (D): official-schedule overlap checks are only trustworthy after the list loaded.
+    let officialSchedulesLoaded = false;
+    const WORKSPACE_LOAD_FAILED_MESSAGE = "שגיאה בטעינת נתונים — העריכה הושבתה. רענן את הדף כדי לנסות שוב.";
+    const OFFICIAL_SCHEDULES_LOAD_FAILED_MESSAGE = "טעינת הסידורים הרשמיים נכשלה. רענן את הדף לפני שמירה.";
+
+    // Phase 6 (C): when the workspace did not load, the editing screens are made non-interactive
+    // (inert: no visual change) so nothing can be edited that could never be saved.
+    function setWorkspaceEditingLocked(locked) {
+      for (const id of ["schedulingView", "fairnessView"]) {
+        const view = getEl(id);
+        if (view) view.inert = Boolean(locked);
+      }
+    }
     let WORKERS = [];
 
     const workersEl = getEl("workers");
@@ -4118,6 +4131,10 @@
     }
 
     async function createCalendarExportLink() {
+      if (!isWorkspaceHydrated) {
+        calendarExportStatusEl.textContent = WORKSPACE_LOAD_FAILED_MESSAGE;
+        return;
+      }
       if (!state.currentSchedule) {
         calendarExportStatusEl.textContent = NO_ACTIVE_SCHEDULE_MESSAGE;
         return;
@@ -4207,6 +4224,7 @@
     async function loadUserWorkspace(uid) {
       if (!window.userDataService) return;
       isWorkspaceHydrated = false;
+      officialSchedulesLoaded = false;
       clearScheduleSnapshotState();
       let data = null;
       let appDataLoadFailed = false;
@@ -4221,6 +4239,7 @@
       if (window.fairnessService) {
         try {
           state.officialSchedules = await window.fairnessService.loadOfficialSchedulesDocs(uid);
+          officialSchedulesLoaded = true;
           updateOfficialScheduleControls();
           renderFairnessPage();
         } catch (err) {
@@ -4235,7 +4254,9 @@
         throw new Error("טעינת נתוני סביבת העבודה נכשלה. השמירה הושבתה כדי להגן על הנתונים הקיימים.");
       }
 
-      isWorkspaceHydrated = true;
+      // Saving is enabled only at the very end, after the whole workspace was applied (see the two
+      // "isWorkspaceHydrated = true" below). A failure part-way through leaves saving disabled, so a
+      // partially loaded screen can never overwrite the saved document.
 
       // If user has no data in Firestore yet, migrate existing local data if present
       if (!data && window.stateStorage) {
@@ -4253,6 +4274,7 @@
         renderWorkers();
         renderWeekSettings();
         await refreshCalendarDays();
+        isWorkspaceHydrated = true;
         return;
       }
 
@@ -4319,6 +4341,7 @@
           updateOfficialScheduleControls();
         }
       }
+      isWorkspaceHydrated = true;
     }
 
     function escapeHtml(str) {
@@ -4462,6 +4485,15 @@
         alert("אין סידור לשמירה. לחץ על 'צור סידור' תחילה.");
         return;
       }
+      if (!isWorkspaceHydrated) {
+        alert(WORKSPACE_LOAD_FAILED_MESSAGE);
+        return;
+      }
+      if (!officialSchedulesLoaded) {
+        // Without the list, an overlapping official schedule would be saved without the usual warning.
+        alert(OFFICIAL_SCHEDULES_LOAD_FAILED_MESSAGE);
+        return;
+      }
       if (!confirmPublishingRestoredSchedule()) return;
 
       const startDate = getBaseStartDate();
@@ -4520,6 +4552,7 @@
         }
 
         state.officialSchedules = await window.fairnessService.loadOfficialSchedulesDocs(currentAuthUid);
+        officialSchedulesLoaded = true;
         state.isCurrentScheduleOfficial = true;
         state.currentOfficialSchedule = record;
 
@@ -5290,22 +5323,31 @@
 
           try {
             await loadUserWorkspace(user.uid);
+            setWorkspaceEditingLocked(false);
             if (autosaveStatusEl) {
               autosaveStatusEl.textContent = isLocal ? "מסונכרן מקומית" : "מסונכרן עם הענן";
             }
           } catch (err) {
             console.error("Failed to load user workspace:", err);
+            isWorkspaceHydrated = false;
+            setWorkspaceEditingLocked(true);
             if (autosaveStatusEl) {
-              autosaveStatusEl.textContent = "שגיאה בטעינת נתונים";
+              autosaveStatusEl.textContent = WORKSPACE_LOAD_FAILED_MESSAGE;
             }
-            renderWorkers();
-            renderWeekSettings();
-            await refreshCalendarDays();
+            try {
+              renderWorkers();
+              renderWeekSettings();
+              await refreshCalendarDays();
+            } catch (renderErr) {
+              console.error("Failed to render after a failed load:", renderErr);
+            }
           }
         } else {
           currentAuthUser = null;
           currentAuthUid = null;
           isWorkspaceHydrated = false;
+          officialSchedulesLoaded = false;
+          setWorkspaceEditingLocked(false);
 
           document.body.classList.remove("authenticated");
           document.documentElement.classList.remove("authenticated");
