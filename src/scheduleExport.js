@@ -77,13 +77,39 @@
     };
   }
 
+  const CALENDAR_STABLE_ID = /^[0-9a-v]{8,64}$/;
+  const CALENDAR_ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+  // Same normalization as calendarRevisionRegistry.normalizeEmployeeName.
+  function normalizeEmployeeName(name) {
+    return String(name ?? "").normalize("NFC").trim().replace(/\s+/g, " ").toLowerCase();
+  }
+
+  // Links published with the calendar revision registry (G3) carry r/o/p/i. A link that claims them but
+  // carries invalid values is rejected instead of silently falling back to the legacy behavior.
+  function compactCalendarInfo(payload) {
+    if (payload.r === undefined && payload.o === undefined && payload.p === undefined && payload.i === undefined) return null;
+    const names = payload.e || [];
+    const valid = Number.isSafeInteger(payload.r) && payload.r > 0
+      && typeof payload.o === "string" && /^[0-9a-f]{32}$/.test(payload.o)
+      && Array.isArray(payload.p) && payload.p.length === 2
+      && payload.p.every(value => typeof value === "string" && CALENDAR_ISO_DATE.test(value)) && payload.p[0] <= payload.p[1]
+      && Array.isArray(payload.i) && payload.i.length === names.length
+      && payload.i.every(id => typeof id === "string" && CALENDAR_STABLE_ID.test(id))
+      && new Set(payload.i).size === payload.i.length;
+    if (!valid) throw new Error("קישור הסידור אינו תקין או שחסרים בו נתונים.");
+    return { revision: payload.r, ownerKey: payload.o, startIso: payload.p[0], endIso: payload.p[1] };
+  }
+
   function expandCompactPayload(payload) {
     if (!payload || payload.v !== 2) return payload;
-    const employees = (payload.e || []).map(name => ({
-      id: employeeId(name),
+    const calendar = compactCalendarInfo(payload);
+    const employees = (payload.e || []).map((name, index) => ({
+      id: calendar ? payload.i[index] : employeeId(name),
       name
     }));
     return {
+      ...(calendar ? { calendar } : {}),
       scheduleId: payload.id,
       createdAt: payload.c,
       timezone: payload.tz || "Asia/Jerusalem",
@@ -114,11 +140,50 @@
     };
   }
 
+  function payloadPeriod(payload) {
+    const starts = (payload.weeks || []).map(week => week.startDate).filter(Boolean).sort();
+    const ends = (payload.weeks || []).map(week => week.endDate).filter(Boolean).sort();
+    const entryDates = (payload.entries || []).map(entry => entry.date).filter(Boolean).sort();
+    const startIso = [starts[0], entryDates[0]].filter(Boolean).sort()[0];
+    const endIso = [ends[ends.length - 1], entryDates[entryDates.length - 1]].filter(Boolean).sort().pop();
+    if (!CALENDAR_ISO_DATE.test(startIso || "") || !CALENDAR_ISO_DATE.test(endIso || "")) {
+      throw new Error("תקופת הסידור אינה תקינה.");
+    }
+    return { startIso, endIso };
+  }
+
+  // Builds the stored link text with the calendar revision fields decided inside the publish transaction.
+  function compactCalendarPayload(payload, { revision, ownerKey, employees, startIso, endIso }) {
+    const compact = compactPayload(payload);
+    const listed = new Set(compact.e.map(normalizeEmployeeName));
+    const extraNames = employees.filter(item => item.extra && !listed.has(normalizeEmployeeName(item.name))).map(item => item.name);
+    compact.e = [...compact.e, ...extraNames];
+    const idByName = new Map(employees.map(item => [normalizeEmployeeName(item.name), item.id]));
+    compact.i = compact.e.map(name => idByName.get(normalizeEmployeeName(name)));
+    if (compact.i.some(id => !id)) throw new Error("זיהוי העובדים בקישור נכשל.");
+    compact.r = revision;
+    compact.o = ownerKey;
+    compact.p = [startIso, endIso];
+    return JSON.stringify(compact);
+  }
+
   async function createEmployeeExportLink(payload, pagePath, uid = null) {
     const url = new URL(pagePath, window.location.href);
-    const compact = JSON.stringify(compactPayload(payload));
-    const { saveSchedulePayload } = await import("./firebaseScheduleStore.js");
-    const result = await saveSchedulePayload(compact, uid);
+    const store = await import("./firebaseScheduleStore.js");
+    let result;
+    if (uid) {
+      const { startIso, endIso } = payloadPeriod(payload);
+      result = await store.publishCalendarLink({
+        uid,
+        startIso,
+        endIso,
+        employeeNames: (payload.employees || []).map(employee => employee.name),
+        buildPayload: details => compactCalendarPayload(payload, details)
+      });
+    } else {
+      // Legacy (no manager session): unchanged format and behavior.
+      result = await store.saveSchedulePayload(JSON.stringify(compactPayload(payload)), uid);
+    }
     url.search = "";
     if (result.uid) {
       url.searchParams.set("u", result.uid);
@@ -158,8 +223,29 @@
     const id = params.get("id");
     const uid = params.get("u");
     if (!id) return null;
-    const { readSchedulePayload } = await import("./firebaseScheduleStore.js");
-    return expandCompactPayload(JSON.parse(await readSchedulePayload(id, uid)));
+    const { loadScheduleRecord } = await import("./firebaseScheduleStore.js");
+    const record = await loadScheduleRecord(id, uid);
+    const schedule = expandCompactPayload(JSON.parse(record.payload));
+    if (schedule?.calendar) {
+      // The revision inside the link text must match the one the publish transaction stored on the document.
+      if (!record.calendar || record.calendar.revision !== schedule.calendar.revision) {
+        throw new Error("נתוני הסידור בקישור אינם תקינים.");
+      }
+      schedule.calendar = { ...schedule.calendar, linkId: id, uid, supersededDates: record.calendar.supersededDates };
+    }
+    return schedule;
+  }
+
+  // Re-reads the link document: which of its dates a newer link has taken over since the page loaded.
+  async function readCalendarLinkState(schedule) {
+    const calendar = schedule?.calendar;
+    if (!calendar?.linkId) throw new Error("נתוני הסידור בקישור אינם תקינים.");
+    const { loadScheduleRecord } = await import("./firebaseScheduleStore.js");
+    const record = await loadScheduleRecord(calendar.linkId, calendar.uid);
+    if (!record.calendar || record.calendar.revision !== calendar.revision) {
+      throw new Error("נתוני הסידור בקישור אינם תקינים.");
+    }
+    return record.calendar;
   }
 
   async function readEmployeePayload() {
@@ -173,6 +259,9 @@
     createEmployeeExportLink,
     createLegacyEmployeeExportLink,
     readPayloadFromHash,
-    readEmployeePayload
+    readEmployeePayload,
+    readCalendarLinkState,
+    expandCompactPayload,
+    compactCalendarPayload
   };
 })();

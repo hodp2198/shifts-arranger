@@ -169,7 +169,25 @@
       addToCalendarEl.disabled = true;
     }
 
+    // Links published with the calendar revision registry (G3) carry schedule.calendar.
+    function isRevisionedLink() {
+      return Boolean(finalizedSchedule?.calendar);
+    }
+
+    function linkFullySuperseded() {
+      return isRevisionedLink() && calendarService.activeLinkDates(finalizedSchedule.calendar).length === 0;
+    }
+
+    function revisionNotice() {
+      if (!isRevisionedLink()) return "";
+      if (linkFullySuperseded()) return "קיים קישור עדכני יותר";
+      return (finalizedSchedule.calendar.supersededDates || []).length ? "קיים קישור עדכני יותר לחלק מהתאריכים" : "";
+    }
+
     function allSelectedEventsCreated(events = selectedEvents()) {
+      if (isRevisionedLink()) {
+        return Boolean(employeeSelectEl.value) && calendarService.isLinkSynced(finalizedSchedule, employeeSelectEl.value);
+      }
       if (!events.length) return false;
       const createdEvents = calendarService.readCreatedEvents();
       return events.every(event => Boolean(createdEvents[event.key]?.googleEventId));
@@ -197,13 +215,23 @@
       }
 
       const events = selectedEvents();
+      const notice = revisionNotice();
+      if (notice) previewMessageEl.textContent = notice;
+      const canSync = () => !(isCalendarExportBlocked() || !oauthConfigured || !googleOAuthService.isAuthorized() || linkFullySuperseded());
       if (!events.length) {
         const emptyState = document.createElement("div");
         emptyState.className = "employee-empty-state";
-        emptyState.textContent = "No shifts found for this employee";
+        emptyState.textContent = isRevisionedLink() ? "אין משמרות" : "No shifts found for this employee";
         eventPreviewEl.replaceChildren(emptyState);
         exportStatusEl.textContent = "אין משמרות";
-        addToCalendarEl.disabled = true;
+        if (!isRevisionedLink()) {
+          addToCalendarEl.disabled = true;
+        } else if (allSelectedEventsCreated(events)) {
+          setCreatedButton();
+        } else {
+          // An employee left with no shifts can still remove the shifts of an earlier link.
+          addToCalendarEl.disabled = !canSync();
+        }
         return;
       }
 
@@ -211,7 +239,7 @@
       if (allSelectedEventsCreated(events)) {
         setCreatedButton();
       } else {
-        addToCalendarEl.disabled = isCalendarExportBlocked() || !oauthConfigured || !googleOAuthService.isAuthorized();
+        addToCalendarEl.disabled = !canSync();
       }
       const rows = events.map(event => {
         const row = document.createElement("div");
@@ -302,12 +330,38 @@
         return;
       }
 
+      if (linkFullySuperseded()) {
+        addToCalendarEl.disabled = true;
+        calendarMessageEl.textContent = "קיים קישור עדכני יותר";
+        return;
+      }
+
       addToCalendarEl.disabled = true;
       authorizeGoogleEl.disabled = true;
       addToCalendarEl.classList.remove("success");
       addToCalendarEl.textContent = "מוסיף ליומן...";
       let completed = false;
       try {
+        if (isRevisionedLink()) {
+          const result = await calendarService.syncGoogleCalendarEvents({
+            schedule: finalizedSchedule,
+            employeeId: employeeSelectEl.value,
+            accessToken,
+            readLinkState: () => scheduleExport.readCalendarLinkState(finalizedSchedule)
+          });
+          finalizedSchedule.calendar.supersededDates = result.frozenDates;
+          if (result.complete) {
+            completed = true;
+            setCreatedButton();
+            calendarMessageEl.textContent = result.frozenDates.length
+              ? "הסידור ביומן עודכן. קיים קישור עדכני יותר לחלק מהתאריכים"
+              : "הסידור ביומן עודכן";
+          } else {
+            // A newer link took over dates during the sync: never reported as success.
+            calendarMessageEl.textContent = revisionNotice() || "קיים קישור עדכני יותר לחלק מהתאריכים";
+          }
+          return;
+        }
         const result = await calendarService.createGoogleCalendarEvents({
           schedule: finalizedSchedule,
           employeeId: employeeSelectEl.value,

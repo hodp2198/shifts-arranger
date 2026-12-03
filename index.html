@@ -3935,10 +3935,13 @@
           };
         })
         .filter(entry => entry.assignments.length);
-      const employees = [...new Set(entries.flatMap(entry => entry.assignments.map(item => item.employeeName)))]
+      const assignedNames = new Set(entries.flatMap(entry => entry.assignments.map(item => item.employeeName)));
+      if (!entries.length || !assignedNames.size) return null;
+      // Active employees with no shifts stay selectable on the employee page ("אין משמרות"),
+      // so they can remove shifts an earlier calendar link gave them.
+      const employees = [...new Set([...assignedNames, ...getWorkersData().map(worker => worker.name)])]
         .sort((a, b) => a.localeCompare(b, "he"))
         .map(name => ({ id: scheduleExport.employeeId(name), name }));
-      if (!entries.length || !employees.length) return null;
       return {
         scheduleId: scheduleExport.createScheduleId(),
         createdAt: new Date().toISOString(),
