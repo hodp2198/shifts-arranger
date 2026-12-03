@@ -342,6 +342,13 @@
     let officialSchedulesLoaded = false;
     const WORKSPACE_LOAD_FAILED_MESSAGE = "שגיאה בטעינת נתונים — העריכה הושבתה. רענן את הדף כדי לנסות שוב.";
     const OFFICIAL_SCHEDULES_LOAD_FAILED_MESSAGE = "טעינת הסידורים הרשמיים נכשלה. רענן את הדף לפני שמירה.";
+    const SAVE_CONFLICT_MESSAGE = "הנתונים עודכנו בחלון או במכשיר אחר. רענן את הדף כדי להמשיך.";
+    const LOGOUT_UNSAVED_CONFIRM = "השמירה בענן לא הושלמה. השינויים נשמרו בגיבוי מקומי בדפדפן זה. להתנתק בכל זאת?";
+    // Used when the local backup itself could not be written: never claim a backup that does not exist.
+    const LOGOUT_UNSAVED_NO_BACKUP_CONFIRM = "השמירה בענן לא הושלמה, וגם לא ניתן היה לשמור גיבוי מקומי בדפדפן זה. אם תתנתק עכשיו, השינויים שלא נשמרו יאבדו. להתנתק בכל זאת?";
+    const legacyImportConfirm = count => `נמצאו בדפדפן זה נתונים מגרסה ישנה של האפליקציה (\u200E${count} עובדים), שנשמרו לפני שנוספה התחברות. לייבא אותם לחשבון שלך? בחר 'ביטול' אם הנתונים אינם שלך.`;
+    const backupRestoreConfirm = when => `נמצאו בדפדפן זה שינויים שלא נשמרו מתאריך ${when}. הנתונים בענן לא השתנו מאז. לשחזר את השינויים?`;
+    const backupNotRestoredConfirm = when => `נמצא גיבוי של שינויים שלא נשמרו מתאריך ${when}, אך הנתונים בענן עודכנו מאז ולכן הוא לא שוחזר. להוריד אותו כקובץ לבדיקה ידנית?\n\nשים לב: הקובץ מכיל נתוני עובדים. שמור אותו במקום מאובטח ומחק אותו כשאינו נחוץ עוד.`;
 
     // Phase 6 (C): when the workspace did not load, the editing screens are made non-interactive
     // (inert: no visual change) so nothing can be edited that could never be saved.
@@ -4221,11 +4228,44 @@
       if (wEl) wEl.innerHTML = "";
     }
 
+    // Phase 6: every load is numbered, and logout or a newer load (another account) raises the number. A
+    // load for an account that is no longer signed in stops at its next step: it never changes the screen, never enables saving and
+    // never saves. A different account's leftovers are cleared before the new account's data is applied.
+    const STALE_WORKSPACE_LOAD = "workspace-load-stale";
+    let workspaceLoadSeq = 0;
+    let loadedWorkspaceUid = null;
+
+    function formatBackupTime(savedAt) {
+      const date = new Date(savedAt);
+      return Number.isNaN(date.getTime()) ? "לא ידוע" : date.toLocaleString("he-IL");
+    }
+
+    // Downloads one backup as a file, only after the user agreed (the question warns it holds employee data).
+    function downloadBackupFile(backup) {
+      const stamp = String(backup.savedAt || "").replace(/[^0-9]/g, "").slice(0, 12) || "backup";
+      const blob = new Blob([JSON.stringify({ savedAt: backup.savedAt, data: backup.data }, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `shift-arranger-unsaved-backup-${stamp}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+
     async function loadUserWorkspace(uid) {
       if (!window.userDataService) return;
+      const loadSeq = ++workspaceLoadSeq;
+      const ensureCurrent = () => {
+        if (loadSeq !== workspaceLoadSeq) {
+          const error = new Error("הטעינה של חשבון קודם הופסקה.");
+          error.code = STALE_WORKSPACE_LOAD;
+          throw error;
+        }
+      };
       isWorkspaceHydrated = false;
       officialSchedulesLoaded = false;
-      clearScheduleSnapshotState();
       let data = null;
       let appDataLoadFailed = false;
       try {
@@ -4234,17 +4274,29 @@
         appDataLoadFailed = true;
         console.warn("Could not load from Firestore:", err);
       }
+      ensureCurrent();
 
       // Load official schedules for fairness tracking
+      let loadedOfficialSchedules = null;
       if (window.fairnessService) {
         try {
-          state.officialSchedules = await window.fairnessService.loadOfficialSchedulesDocs(uid);
-          officialSchedulesLoaded = true;
-          updateOfficialScheduleControls();
-          renderFairnessPage();
+          loadedOfficialSchedules = await window.fairnessService.loadOfficialSchedulesDocs(uid);
         } catch (err) {
           console.warn("Could not load official schedules:", err);
         }
+        ensureCurrent();
+      }
+
+      if (loadedWorkspaceUid !== null && loadedWorkspaceUid !== uid) {
+        resetWorkspaceToEmpty();
+      }
+      loadedWorkspaceUid = uid;
+      clearScheduleSnapshotState();
+      if (loadedOfficialSchedules) {
+        state.officialSchedules = loadedOfficialSchedules;
+        officialSchedulesLoaded = true;
+        updateOfficialScheduleControls();
+        renderFairnessPage();
       }
 
       if (appDataLoadFailed) {
@@ -4258,13 +4310,48 @@
       // "isWorkspaceHydrated = true" below). A failure part-way through leaves saving disabled, so a
       // partially loaded screen can never overwrite the saved document.
 
-      // If user has no data in Firestore yet, migrate existing local data if present
+      // Unsaved changes from an earlier session of THIS user (local backup). Never restored automatically:
+      // the user is asked, and the cloud version is rechecked right before restoring. If the cloud changed,
+      // nothing is restored; the backup can only be downloaded. A declined backup is kept for a later login.
+      let restoreFromBackup = false;
+      const backup = window.userDataService.findUnsavedBackup ? window.userDataService.findUnsavedBackup(uid) : null;
+      if (backup) {
+        const when = formatBackupTime(backup.savedAt);
+        let cloudChanged = !backup.restorable;
+        if (backup.restorable && confirm(backupRestoreConfirm(when))) {
+          const check = await window.userDataService.prepareBackupRestore(uid, backup.id);
+          ensureCurrent();
+          if (check.status === "restorable") {
+            data = check.data;
+            restoreFromBackup = true;
+          } else if (check.status === "changed") {
+            cloudChanged = true;
+          } else {
+            console.warn("The cloud version could not be checked; the backup was kept and not restored.");
+          }
+        }
+        if (cloudChanged && confirm(backupNotRestoredConfirm(when))) {
+          downloadBackupFile(backup);
+        }
+      }
+
+      // Data saved in this browser by the old version from before sign-in existed (it belongs to no
+      // account). Imported only into an account with no cloud data, only with the user's consent, and
+      // removed from the browser only after the cloud save succeeded, so it reaches one account at most.
       if (!data && window.stateStorage) {
+        const legacyKey = window.stateStorage.STORAGE_KEY;
         const localData = window.stateStorage.readSavedData();
-        if (localData && Array.isArray(localData.workers) && localData.workers.length > 0) {
+        const legacyRaw = localStorage.getItem(legacyKey);
+        if (localData && Array.isArray(localData.workers) && localData.workers.length > 0
+          && confirm(legacyImportConfirm(localData.workers.length))) {
           data = localData;
-          // Save migrated data to Firestore under this user's UID in the background
-          window.userDataService.saveUserAppData(uid, data, { immediate: true }).catch(() => {});
+          window.userDataService.saveUserAppData(uid, data, { immediate: true })
+            .then(result => {
+              if (result?.success && localStorage.getItem(legacyKey) === legacyRaw) {
+                window.stateStorage.removeSavedData();
+              }
+            })
+            .catch(() => {});
         }
       }
 
@@ -4274,6 +4361,7 @@
         renderWorkers();
         renderWeekSettings();
         await refreshCalendarDays();
+        ensureCurrent();
         isWorkspaceHydrated = true;
         return;
       }
@@ -4323,12 +4411,15 @@
       }
 
       await refreshCalendarDays();
+      ensureCurrent();
 
       if (state.scheduleSnapshot) {
         const savedPlainText = data.plainResult || "";
         try {
           await restoreSavedSchedule(state.scheduleSnapshot, savedPlainText);
+          ensureCurrent();
         } catch (err) {
+          if (err?.code === STALE_WORKSPACE_LOAD) throw err;
           console.warn("Could not restore the saved schedule:", err);
           state.currentSchedule = null;
           state.currentWorkers = [];
@@ -4341,7 +4432,12 @@
           updateOfficialScheduleControls();
         }
       }
+      ensureCurrent();
       isWorkspaceHydrated = true;
+      if (restoreFromBackup) {
+        // Saved through the normal conflict check; the backup is deleted only once this save succeeds.
+        saveState(true);
+      }
     }
 
     function escapeHtml(str) {
@@ -4806,7 +4902,15 @@
           }
         })
         .catch(err => {
+          if (err?.code === "save-cancelled") return;
           console.error("Auto-save failed:", err);
+          if (err?.code === "save-conflict") {
+            // Another tab or device saved newer data. Nothing more is saved here; the unsaved changes stay
+            // on screen and in this user's local backup until the page is refreshed.
+            setWorkspaceEditingLocked(true);
+            if (autosaveStatusEl) autosaveStatusEl.textContent = SAVE_CONFLICT_MESSAGE;
+            return;
+          }
           if (autosaveStatusEl) {
             autosaveStatusEl.textContent = "שגיאה בשמירה בענן";
           }
@@ -5271,6 +5375,12 @@
           if (currentAuthUid === user.uid && document.body.classList.contains("authenticated")) {
             return;
           }
+          // A new or different account: nothing queued for the previous one may run, and saving stays off
+          // until this account's workspace is fully loaded.
+          isWorkspaceHydrated = false;
+          if (window.userDataService?.cancelPendingSave) {
+            window.userDataService.cancelPendingSave();
+          }
           currentAuthUser = user;
           currentAuthUid = user.uid;
 
@@ -5304,6 +5414,13 @@
             adminLogoutBtn._hasLogoutListener = true;
             adminLogoutBtn.addEventListener("click", async () => {
               if (confirm("האם אתה בטוח שברצונך להתנתק מהמערכת?")) {
+                // Save pending changes first, within a time limit (never hangs while offline).
+                const flushed = window.userDataService?.flushBeforeLogout
+                  ? await window.userDataService.flushBeforeLogout({ timeoutMs: 8000 }).catch(() => ({ ok: false }))
+                  : { ok: true };
+                if (!flushed.ok && !confirm(flushed.backedUp === true ? LOGOUT_UNSAVED_CONFIRM : LOGOUT_UNSAVED_NO_BACKUP_CONFIRM)) {
+                  return;
+                }
                 try {
                   await window.authService.logoutAdmin();
                 } catch (err) {
@@ -5323,11 +5440,14 @@
 
           try {
             await loadUserWorkspace(user.uid);
+            if (currentAuthUid !== user.uid) return;
             setWorkspaceEditingLocked(false);
             if (autosaveStatusEl) {
               autosaveStatusEl.textContent = isLocal ? "מסונכרן מקומית" : "מסונכרן עם הענן";
             }
           } catch (err) {
+            // A load for an account that is no longer signed in: the current account is left untouched.
+            if (err?.code === STALE_WORKSPACE_LOAD || currentAuthUid !== user.uid) return;
             console.error("Failed to load user workspace:", err);
             isWorkspaceHydrated = false;
             setWorkspaceEditingLocked(true);
@@ -5367,7 +5487,9 @@
           }
 
           // Clear local in-memory state and reset fields
+          workspaceLoadSeq++; // a load still running for the account that just signed out stops here
           resetWorkspaceToEmpty();
+          loadedWorkspaceUid = null;
           updateLoginButtonLabel();
         }
       }
@@ -5432,15 +5554,33 @@
     import {
       loadUserAppData,
       saveUserAppData,
-      cancelPendingSave
+      cancelPendingSave,
+      retryPendingSave,
+      hasUnsavedChanges,
+      flushBeforeLogout,
+      findUnsavedBackup,
+      prepareBackupRestore
     } from "./src/userDataService.js";
     import * as fairnessService from "./src/fairnessService.js";
 
     window.userDataService = {
       loadUserAppData,
       saveUserAppData,
-      cancelPendingSave
+      cancelPendingSave,
+      retryPendingSave,
+      hasUnsavedChanges,
+      flushBeforeLogout,
+      findUnsavedBackup,
+      prepareBackupRestore
     };
+
+    // The browser's standard warning when closing or refreshing with changes not yet saved.
+    window.addEventListener("beforeunload", event => {
+      if (hasUnsavedChanges()) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
+    });
 
     window.fairnessService = fairnessService;
 

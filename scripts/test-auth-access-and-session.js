@@ -56,7 +56,14 @@ async function runAuthAccessAndSessionTests() {
     assert.ok(authSource.includes('preloadFirebaseAuth'), 'Must expose preloadFirebaseAuth for synchronous popup opening');
     assert.ok(!authSource.includes('browserLocalPersistence'), 'Must NOT use browserLocalPersistence');
     assert.ok(!authSource.includes('beforeunload'), 'Must NOT rely on beforeunload');
-    assert.ok(!indexHtml.includes('beforeunload'), 'index.html must NOT rely on beforeunload for auth');
+    // Phase 6 (approved): index.html has exactly one beforeunload handler — the unsaved-changes warning —
+    // and it does nothing with authentication.
+    const unloadHandlers = indexHtml.split('beforeunload').length - 1;
+    assert.strictEqual(unloadHandlers, 1, 'index.html has only the unsaved-changes beforeunload warning');
+    const unloadStart = indexHtml.indexOf('beforeunload');
+    const handler = indexHtml.slice(unloadStart, indexHtml.indexOf('});', unloadStart));
+    assert.ok(handler.includes('hasUnsavedChanges()'), 'beforeunload only checks for unsaved changes');
+    assert.ok(!/auth|logout|signOut|session/i.test(handler), 'index.html must NOT rely on beforeunload for auth');
   });
 
   test("2. Login card preserves design, starts buttons disabled until Auth ready, and includes Hebrew access request link", () => {

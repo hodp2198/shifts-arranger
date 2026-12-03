@@ -154,7 +154,8 @@ async function runLocalIsolationTests() {
       workers: [{ name: "עובד מקומי", min: 1, max: 5 }]
     };
 
-    // Save
+    // Save (Phase 6: a save is accepted only after this page loaded the workspace — no blind overwrites)
+    assert.strictEqual(await userDataService.loadUserAppData(testUid), null);
     const saveRes = await userDataService.saveUserAppData(testUid, workspaceData, { immediate: true });
     assert.strictEqual(saveRes.success, true);
 
