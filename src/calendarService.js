@@ -395,11 +395,42 @@
     };
   }
 
+  // Offset of a time zone (ms) at a moment in time, including daylight saving time.
+  function zoneOffsetMs(utcMs, timeZone) {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
+      timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit"
+    }).formatToParts(new Date(utcMs)).map(part => [part.type, part.value]));
+    return Date.UTC(+parts.year, parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second) - utcMs;
+  }
+
+  // The moment an event time stands for. Google answers with RFC 3339 times that carry an offset
+  // ("2027-01-03T14:30:00+02:00") even when they were sent without one plus a timeZone, so times are
+  // compared as moments, never as text. An unknown time zone falls back to the text (an extra update at worst).
+  function eventInstant(time) {
+    const text = time?.dateTime || "";
+    try {
+      if (/(Z|[+-]\d\d:\d\d)$/i.test(text)) {
+        const ms = Date.parse(text);
+        if (!Number.isNaN(ms)) return `t:${ms}`;
+      }
+      const local = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d))?$/.exec(text);
+      if (local && time.timeZone) {
+        const wall = Date.UTC(+local[1], local[2] - 1, +local[3], +local[4], +local[5], +(local[6] || 0));
+        const firstGuess = wall - zoneOffsetMs(wall, time.timeZone);
+        return `t:${wall - zoneOffsetMs(firstGuess, time.timeZone)}`; // second pass: exact across a DST change
+      }
+    } catch (error) {
+      // Unknown time zone: compare the text.
+    }
+    return `s:${text}`;
+  }
+
   function sameEventContent(item, body) {
     const pick = value => JSON.stringify([
       value?.summary || "", value?.description || "",
-      value?.start?.dateTime || "", value?.start?.timeZone || "",
-      value?.end?.dateTime || "", value?.end?.timeZone || "",
+      eventInstant(value?.start), value?.start?.timeZone || "",
+      eventInstant(value?.end), value?.end?.timeZone || "",
       value?.extendedProperties?.private?.rev || ""
     ]);
     return pick(item) === pick(body);

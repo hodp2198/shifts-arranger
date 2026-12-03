@@ -60,6 +60,19 @@ const TITLES = { night1: "נייט 1", night2: "נייט 2" };
 const clone = value => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)));
 
 // ---- Fake Google Calendar ------------------------------------------------------------------------
+// Like the real API, stored times come back as RFC 3339 WITH the offset of the event's time zone
+// ("2026-11-03T14:30:00+02:00", "+03:00" in summer), even when they were sent without one plus a timeZone.
+function asGoogleTime(time) {
+  if (!time?.dateTime || !time.timeZone || /(Z|[+-]\d\d:\d\d)$/i.test(time.dateTime)) return time;
+  const local = time.dateTime.slice(0, 19);
+  const approximate = new Date(Date.parse(`${local}Z`) - 2 * 3600 * 1000);
+  const name = new Intl.DateTimeFormat("en-US", { timeZone: time.timeZone, timeZoneName: "longOffset" })
+    .formatToParts(approximate).find(part => part.type === "timeZoneName").value; // "GMT+02:00"
+  return { ...time, dateTime: `${local}${name === "GMT" ? "+00:00" : name.slice(3)}` };
+}
+const asGoogleReturns = event => ({ ...event,
+  ...(event.start ? { start: asGoogleTime(event.start) } : {}), ...(event.end ? { end: asGoogleTime(event.end) } : {}) });
+
 function createFakeGoogle({ searchMode = "AND", detectCollisions = true, cancelledDetails = true, pageSize = 2500 } = {}) {
   const events = new Map();
   let etagSeq = 0;
@@ -140,7 +153,7 @@ function createFakeGoogle({ searchMode = "AND", detectCollisions = true, cancell
     } else {
       id = `auto${String(++autoSeq).padStart(6, "0")}`;
     }
-    const event = { ...clone(body), id, status: body.status || "confirmed", etag: newEtag() };
+    const event = { ...asGoogleReturns(clone(body)), id, status: body.status || "confirmed", etag: newEtag() };
     events.set(id, event);
     return response(200, event);
   }
@@ -180,12 +193,12 @@ function createFakeGoogle({ searchMode = "AND", detectCollisions = true, cancell
     }
     if (method === "PUT") {
       if (request.ifMatch && request.ifMatch !== event.etag) return failure(412, "conditionNotMet");
-      const next = { ...clone(request.body), id: event.id, status: request.body.status || "confirmed", etag: newEtag() };
+      const next = { ...asGoogleReturns(clone(request.body)), id: event.id, status: request.body.status || "confirmed", etag: newEtag() };
       events.set(id, next);
       return response(200, next);
     }
     if (method === "PATCH") { // used only by the legacy flow
-      const next = { ...event, ...clone(request.body), id: event.id, etag: newEtag() };
+      const next = asGoogleReturns({ ...event, ...clone(request.body), id: event.id, etag: newEtag() });
       events.set(id, next);
       return response(200, next);
     }
@@ -594,6 +607,41 @@ test("S1. The same link synced twice creates no duplicates and writes nothing th
   assert.deepEqual(shiftsInCalendar(google, opened, "דנה"), ["2026-11-03 night1 r" + opened.schedule.calendar.revision, "2026-11-05 night2 r" + opened.schedule.calendar.revision]);
   assert.ok(calendar.service.isLinkSynced(opened.schedule, employeeIdOf(opened, "דנה")));
   assertUntouched(google, seeded);
+});
+
+test("S18. Times returned with offsets (winter, summer, both DST change days) are not rewritten; a genuine time change is", async () => {
+  const google = createFakeGoogle();
+  const calendar = loadCalendarService(google);
+  // Israel 2027: daylight saving time from 26.3 to 31.10. Shifts are 14:30–15:30 local time.
+  const dates = ["2027-01-05", "2027-03-25", "2027-03-26", "2027-10-30", "2027-10-31"];
+  const opened = await publish({ start: "2027-01-03", end: "2027-11-06", shifts: dates.map(date => [date, "night1", "דנה"]) });
+  const first = await sync(calendar, opened, "דנה");
+  assert.equal(first.created, 5);
+  const eventOn = date => [...google.events.values()].find(event => event.extendedProperties?.private?.date === date);
+  assert.deepEqual(dates.map(date => eventOn(date).start.dateTime.slice(19)), ["+02:00", "+02:00", "+03:00", "+03:00", "+02:00"],
+    "the fake answers like Google: local time with the offset of that date");
+
+  // 1. Unchanged events: nothing is written (the original bug rewrote every event here).
+  const writesBefore = writes(google).length;
+  const second = await sync(calendar, opened, "דנה");
+  assert.equal(second.unchanged, 5);
+  assert.equal(writes(google).length, writesBefore, "no writes on an unchanged re-sync");
+
+  // 2. The same moments written another way (UTC) are still the same: nothing is written.
+  google.userEdit(eventOn("2027-01-05").id, { start: { dateTime: "2027-01-05T12:30:00Z", timeZone: TZ } });
+  google.userEdit(eventOn("2027-03-26").id, { end: { dateTime: "2027-03-26T12:30:00Z", timeZone: TZ } });
+  const third = await sync(calendar, opened, "דנה");
+  assert.equal(third.unchanged, 5);
+  assert.equal(writes(google).length, writesBefore, "equivalent times are not rewritten");
+
+  // 3. Genuine changes are restored: one hour later, and the same clock time with a different offset.
+  google.userEdit(eventOn("2027-03-25").id, { start: { dateTime: "2027-03-25T15:30:00+02:00", timeZone: TZ } });
+  google.userEdit(eventOn("2027-10-30").id, { start: { dateTime: "2027-10-30T14:30:00+02:00", timeZone: TZ } });
+  const fourth = await sync(calendar, opened, "דנה");
+  assert.equal(fourth.updated, 2);
+  assert.equal(fourth.complete, true);
+  assert.equal(eventOn("2027-03-25").start.dateTime, "2027-03-25T14:30:00+02:00");
+  assert.equal(eventOn("2027-10-30").start.dateTime, "2027-10-30T14:30:00+03:00");
 });
 
 test("S2. The SAME schedule through a new link (e.g. after a reload) updates the same events — no duplicates", async () => {
