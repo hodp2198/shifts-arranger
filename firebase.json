@@ -16,7 +16,9 @@
       "vendor/*.package.json",
       "package.json",
       "package-lock.json",
-      "**/*.log"
+      "**/*.log",
+      "**/*backup*.json",
+      "**/*.token"
     ],
     "rewrites": [
       {

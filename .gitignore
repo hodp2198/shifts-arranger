@@ -1,2 +1,9 @@
 .firebase/
 .DS_Store
+
+# Backups and access tokens must never be committed. scripts/firestore-backup.js also refuses to
+# write a backup inside this folder; the calendar test writes nothing to disk.
+*backup*.json
+.env
+.env.*
+*.token
