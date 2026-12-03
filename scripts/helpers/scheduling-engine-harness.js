@@ -63,6 +63,8 @@ function getCompiledScripts() {
 ;globalThis.__testBridge = {
   setWorkers(list) { WORKERS = list; },
   getWorkers() { return WORKERS; },
+  setSession(uid, hydrated) { currentAuthUid = uid; isWorkspaceHydrated = hydrated; },
+  getSession() { return { uid: currentAuthUid, hydrated: isWorkspaceHydrated }; },
   state
 };`;
   const engine = new vm.Script(loadEngineSource(PROJECT_ROOT) + bridge, { filename: "index.html#inline-engine" });
@@ -85,7 +87,9 @@ function createSeededRandomSource(seed) {
 }
 
 function createFakeElement(props = {}) {
+  const listeners = {};
   const element = {
+    listeners,
     value: "",
     checked: false,
     disabled: false,
@@ -97,7 +101,8 @@ function createFakeElement(props = {}) {
     dataset: {},
     options: [],
     classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
-    addEventListener() {},
+    // Listeners are recorded (never invoked automatically) so tests can trigger the real UI handlers.
+    addEventListener(type, handler) { (listeners[type] = listeners[type] || []).push(handler); },
     removeEventListener() {},
     setAttribute() {},
     removeAttribute() {},
@@ -148,7 +153,12 @@ function createEngine(options = {}) {
       if (!elementsById.has(id)) elementsById.set(id, createFakeElement({ id }));
       return elementsById.get(id);
     },
-    querySelector: () => null,
+    querySelector(selector) {
+      // Supports the worker-card lookup used when a saved workspace is applied: .worker[data-worker="NAME"]
+      const match = /^\.worker\[data-worker="(.*)"\]$/.exec(selector);
+      if (match) return workerCards.find(card => card.dataset.worker === match[1]) || null;
+      return null;
+    },
     querySelectorAll(selector) {
       if (selector === ".worker") return [...workerCards];
       return [];
@@ -297,6 +307,33 @@ function createEngine(options = {}) {
       return sandbox.validateSchedule(schedule, workers, "test", { silent: true });
     },
 
+    /** Installs fake services/globals (e.g. userDataService, fairnessService, scheduleExport) into the sandbox. */
+    installServices(services) {
+      Object.assign(sandbox, services);
+      return api;
+    },
+
+    /** Sets the signed-in uid and the "workspace hydrated" flag that gate saveState. */
+    setSession(uid, hydrated = true) {
+      bridge.setSession(uid, hydrated);
+      return api;
+    },
+
+    session() {
+      return bridge.getSession();
+    },
+
+    /** Runs the real handlers the page registered on an element id, in order. */
+    async trigger(id, type = "click", event = {}) {
+      const handlers = document.getElementById(id).listeners[type] || [];
+      if (!handlers.length) throw new Error(`No '${type}' handler registered on #${id}`);
+      for (const handler of handlers) await handler({ preventDefault() {}, target: createFakeElement(), ...event });
+    },
+
+    element(id) {
+      return document.getElementById(id);
+    },
+
     state: bridge.state
   };
 
@@ -338,6 +375,7 @@ module.exports = {
   PROJECT_ROOT,
   PRODUCTION_SHUFFLE_SEED,
   createEngine,
+  createFakeElement,
   scheduleRows,
   weeklyCounts
 };

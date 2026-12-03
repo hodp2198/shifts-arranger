@@ -329,8 +329,15 @@
       currentRoute: "/",
       calendar: {
         warning: ""
-      }
+      },
+      // Last known saved schedule snapshot (carried forward unchanged while no schedule is displayed).
+      scheduleSnapshot: null,
+      // Inputs fingerprint and time of the generation the displayed schedule came from.
+      scheduleMeta: null,
+      // True when a restored schedule was generated from inputs that have changed since.
+      restoredScheduleInputsChanged: false
     };
+    let isRestoringSchedule = false;
     let WORKERS = [];
 
     const workersEl = getEl("workers");
@@ -1597,6 +1604,7 @@
       state.currentSchedule = null;
       state.currentWorkers = [];
       state.currentWarnings = [];
+      clearScheduleSnapshotState();
       clearManualOverrides();
       state.shuffleSeed = 0;
       state.weekDetectionWarnings = [];
@@ -3520,8 +3528,10 @@
         warningsEl.innerHTML = warnings.map(w => `<div class="warning-item" style="color:#b00; padding:4px 0;">⚠ ${escapeHtml(w)}</div>`).join("");
         return;
       }
+      if (!existing) markScheduleFreshlyGenerated();
       const appliedManualOverrides = applyManualOverrides(schedule, workers);
-      if (appliedManualOverrides) {
+      // A restored snapshot already holds the exact warnings shown before (manual edits included).
+      if (appliedManualOverrides && !existing?.preserveWarnings) {
         warnings = [
           ...collectFinalWarnings(schedule, workers),
           ...collectManualOverrideWarnings(schedule, workers)
@@ -3945,8 +3955,171 @@
       };
     }
 
+    // ---- Schedule persistence (scheduleSnapshot) ----
+    const SCHEDULE_SNAPSHOT_VERSION = 1;
+    const NO_ACTIVE_SCHEDULE_MESSAGE = "אין סידור פעיל. לחץ 'צור סידור' תחילה.";
+
+    function hashScheduleText(text) {
+      let hash = 0x811c9dc5;
+      for (let index = 0; index < text.length; index++) {
+        hash ^= text.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193) >>> 0;
+      }
+      return hash.toString(16).padStart(8, "0");
+    }
+
+    function computeScheduleInputsFingerprint() {
+      const sorted = values => [...(values || [])].sort();
+      const workers = [...document.querySelectorAll(".worker")].map(card => {
+        const name = card.dataset.worker;
+        const availability = getWorkerAvailability(name);
+        return [
+          name,
+          Boolean(card.querySelector(".active-worker")?.checked),
+          String(card.querySelector(".min-shifts")?.value ?? ""),
+          String(card.querySelector(".max-shifts")?.value ?? ""),
+          Boolean(card.querySelector(".night2-only")?.checked),
+          Boolean(availability.hasSubmitted),
+          sorted(availability.submitted),
+          sorted(availability.blocked),
+          sorted(availability.preferred),
+          sorted(availability.avoid)
+        ];
+      }).sort((a, b) => a[0].localeCompare(b[0]));
+      const special = Object.keys(state.special || {}).sort().map(iso => [iso, Boolean(state.special[iso]?.closed)]);
+      return hashScheduleText(JSON.stringify({
+        days: getScheduleDays().map(day => [day.iso, day.week, Boolean(day.closed)]),
+        workers,
+        oneTimeRules: (oneTimeRulesEl?.value || "").trim(),
+        special
+      }));
+    }
+
+    function markScheduleFreshlyGenerated() {
+      state.scheduleMeta = {
+        inputsFingerprint: computeScheduleInputsFingerprint(),
+        generatedAt: new Date().toISOString()
+      };
+      state.restoredScheduleInputsChanged = false;
+    }
+
+    function clearScheduleSnapshotState() {
+      state.scheduleSnapshot = null;
+      state.scheduleMeta = null;
+      state.restoredScheduleInputsChanged = false;
+    }
+
+    function scheduleSnapshotDays(schedule) {
+      return Object.values(schedule || {})
+        .flat()
+        .filter(entry => entry?.day?.iso)
+        .map(entry => ({ iso: entry.day.iso, week: entry.day.week, closed: Boolean(entry.closed) }))
+        .sort((a, b) => a.iso.localeCompare(b.iso));
+    }
+
+    function buildScheduleSnapshot() {
+      if (!state.currentSchedule || !window.fairnessService?.snapshotAssignments) return null;
+      const days = scheduleSnapshotDays(state.currentSchedule);
+      const assignments = window.fairnessService.snapshotAssignments(state.currentSchedule)
+        .map(item => ({ iso: item.iso, monthKey: item.monthKey, slot1: item.slot1 || null, slot2: item.slot2 || null }));
+      if (!days.length || !assignments.length) return null;
+      return {
+        version: SCHEDULE_SNAPSHOT_VERSION,
+        savedAt: new Date().toISOString(),
+        generatedAt: state.scheduleMeta?.generatedAt || null,
+        startIso: days[0].iso,
+        endIso: days[days.length - 1].iso,
+        days,
+        assignments,
+        warnings: (state.currentWarnings || []).filter(warning => typeof warning === "string"),
+        inputsFingerprint: state.scheduleMeta?.inputsFingerprint || null
+      };
+    }
+
+    // The value written by saveState: a fresh snapshot of the displayed schedule, otherwise the
+    // last known snapshot unchanged (never dropped because a load or restore did not complete).
+    function scheduleSnapshotForSave() {
+      if (state.currentSchedule) {
+        const snapshot = buildScheduleSnapshot();
+        if (snapshot) state.scheduleSnapshot = snapshot;
+      }
+      return state.scheduleSnapshot || null;
+    }
+
+    function isRestorableScheduleSnapshot(snapshot) {
+      return Boolean(
+        snapshot
+        && typeof snapshot === "object"
+        && snapshot.version === SCHEDULE_SNAPSHOT_VERSION
+        && typeof snapshot.startIso === "string"
+        && typeof snapshot.endIso === "string"
+        && Array.isArray(snapshot.days) && snapshot.days.length
+        && snapshot.days.every(day => day && typeof day.iso === "string")
+        && Array.isArray(snapshot.assignments) && snapshot.assignments.length
+        && snapshot.assignments.every(item => item && typeof item.iso === "string")
+      );
+    }
+
+    // Restores the exact saved schedule without running the scheduling engine.
+    // Returns true only when the schedule is displayed; never writes to storage.
+    async function restoreSavedSchedule(snapshot, savedPlainText = "") {
+      if (!isRestorableScheduleSnapshot(snapshot) || !window.fairnessService?.reconstructScheduleFromOfficial) return false;
+      const days = getScheduleDays();
+      if (!days.length || days[0].iso !== snapshot.startIso || days[days.length - 1].iso !== snapshot.endIso) return false;
+
+      const dayKey = list => JSON.stringify(list.map(day => [day.iso, day.week, Boolean(day.closed)]));
+      let inputsChanged = dayKey(days) !== dayKey(snapshot.days)
+        || !snapshot.inputsFingerprint
+        || snapshot.inputsFingerprint !== computeScheduleInputsFingerprint();
+
+      const { schedule, workers } = window.fairnessService.reconstructScheduleFromOfficial(
+        { assignments: snapshot.assignments, daysSnapshot: snapshot.days },
+        days,
+        getAllWorkersData()
+      );
+      const oneTimeRules = collectOneTimeRules(workers, days, []);
+      applyOnlyRules(workers, days, oneTimeRules);
+      restrictOneTimeOnlyWorkers(workers, days, oneTimeRules);
+      rebuildWorkerStats(schedule, workers);
+
+      // Snapshots saved with warnings show exactly those; older snapshots (no field) recompute them.
+      const savedWarnings = Array.isArray(snapshot.warnings)
+        ? snapshot.warnings.filter(warning => typeof warning === "string")
+        : null;
+      isRestoringSchedule = true;
+      try {
+        await renderSchedule(savedWarnings
+          ? { schedule, workers, warnings: savedWarnings, preserveWarnings: true }
+          : { schedule, workers, warnings: collectFinalWarnings(schedule, workers) });
+      } finally {
+        isRestoringSchedule = false;
+      }
+      if (state.currentSchedule !== schedule) return false;
+
+      if (savedPlainText && plainResultEl.value !== savedPlainText) inputsChanged = true;
+      state.scheduleMeta = {
+        inputsFingerprint: snapshot.inputsFingerprint || null,
+        generatedAt: snapshot.generatedAt || null
+      };
+      state.restoredScheduleInputsChanged = inputsChanged;
+      statusBadgeEl.textContent = inputsChanged
+        ? "הסידור השמור שוחזר — נתונים השתנו מאז יצירתו, מומלץ לבדוק או ליצור מחדש"
+        : "הסידור השמור שוחזר";
+      return true;
+    }
+
+    // A restored schedule whose inputs changed may be published only after explicit confirmation.
+    function confirmPublishingRestoredSchedule() {
+      if (!state.restoredScheduleInputsChanged) return true;
+      return window.confirm("הסידור המוצג שוחזר מהשמירה, אבל נתונים השתנו מאז שנוצר. להמשיך עם הסידור המוצג בדיוק כפי שהוא?");
+    }
+
     async function createCalendarExportLink() {
-      if (!state.currentSchedule) await renderSchedule();
+      if (!state.currentSchedule) {
+        calendarExportStatusEl.textContent = NO_ACTIVE_SCHEDULE_MESSAGE;
+        return;
+      }
+      if (!confirmPublishingRestoredSchedule()) return;
       const payload = finalizedSchedulePayload();
       if (!payload) {
         calendarExportStatusEl.textContent = "אין סידור סופי ליצוא.";
@@ -3997,6 +4170,7 @@
       state.currentSchedule = null;
       state.currentWorkers = [];
       state.currentWarnings = [];
+      clearScheduleSnapshotState();
       state.manualOverrides = {};
       state.shuffleSeed = 0;
       state.weekDetectionWarnings = [];
@@ -4030,6 +4204,7 @@
     async function loadUserWorkspace(uid) {
       if (!window.userDataService) return;
       isWorkspaceHydrated = false;
+      clearScheduleSnapshotState();
       let data = null;
       let appDataLoadFailed = false;
       try {
@@ -4085,6 +4260,8 @@
       if (bulkExcelNotesEl) bulkExcelNotesEl.value = data.bulkExcelNotes || "";
       if (oneTimeRulesEl) oneTimeRulesEl.value = data.oneTimeRules || "";
       if (plainResultEl) plainResultEl.value = data.plainResult || "";
+      // Kept exactly as loaded (even if it cannot be restored) so a later save never drops it.
+      state.scheduleSnapshot = data.scheduleSnapshot && typeof data.scheduleSnapshot === "object" ? data.scheduleSnapshot : null;
       state.manualOverrides = data.manualOverrides && typeof data.manualOverrides === "object" ? data.manualOverrides : {};
       state.special = {};
       Object.entries(data.special || {}).forEach(([iso, item]) => {
@@ -4121,6 +4298,24 @@
       }
 
       await refreshCalendarDays();
+
+      if (state.scheduleSnapshot) {
+        const savedPlainText = data.plainResult || "";
+        try {
+          await restoreSavedSchedule(state.scheduleSnapshot, savedPlainText);
+        } catch (err) {
+          console.warn("Could not restore the saved schedule:", err);
+          state.currentSchedule = null;
+          state.currentWorkers = [];
+          state.currentWarnings = [];
+          state.scheduleMeta = null;
+          state.restoredScheduleInputsChanged = false;
+          if (outputEl) outputEl.innerHTML = "";
+          if (warningsEl) warningsEl.innerHTML = "";
+          if (plainResultEl) plainResultEl.value = savedPlainText;
+          updateOfficialScheduleControls();
+        }
+      }
     }
 
     function escapeHtml(str) {
@@ -4264,6 +4459,7 @@
         alert("אין סידור לשמירה. לחץ על 'צור סידור' תחילה.");
         return;
       }
+      if (!confirmPublishingRestoredSchedule()) return;
 
       const startDate = getBaseStartDate();
       const days = getScheduleDays();
@@ -4408,6 +4604,8 @@
         });
 
         state.currentOfficialSchedule = officialRecord;
+        markScheduleFreshlyGenerated();
+        saveState(true);
         if (statusBadgeEl) {
           statusBadgeEl.textContent = "סידור רשמי מוצג כעת ✓";
         }
@@ -4503,7 +4701,7 @@
     }
 
     function saveState(immediate = false) {
-      if (!currentAuthUid || !window.userDataService || !isWorkspaceHydrated) {
+      if (!currentAuthUid || !window.userDataService || !isWorkspaceHydrated || isRestoringSchedule) {
         return;
       }
       const startDate = getBaseStartDate();
@@ -4543,6 +4741,7 @@
         oneTimeRules: oneTimeRulesEl ? oneTimeRulesEl.value : "",
         plainResult: plainResultEl ? plainResultEl.value : "",
         manualOverrides: state.manualOverrides,
+        scheduleSnapshot: scheduleSnapshotForSave(),
         special: state.special,
         detectedWeeks: getDetectedWeekConfigs().map(week => ({
           start: isoDate(week.start),
@@ -4592,7 +4791,11 @@
       statusBadgeEl.textContent = "עריכות ידניות אופסו";
     });
     getEl("copyResult")?.addEventListener("click", async () => {
-      if (!plainResultEl?.value.trim()) await renderSchedule();
+      if (!plainResultEl?.value.trim()) {
+        if (statusBadgeEl) statusBadgeEl.textContent = NO_ACTIVE_SCHEDULE_MESSAGE;
+        return;
+      }
+      if (state.currentSchedule && !confirmPublishingRestoredSchedule()) return;
       try {
         await navigator.clipboard.writeText(plainResultEl?.value || "");
         const copyTextEl = getEl("copyResultText");
@@ -4800,6 +5003,8 @@
         state.shuffleSeed = (state.shuffleSeed || 34) + 1;
         syncOneTimeConstraintsNow("before refresh week");
         await renderSchedule(regenerateScheduleWeek(weekIndex));
+        // Other weeks are kept as they were, so a restored schedule with changed inputs stays flagged.
+        if (!state.restoredScheduleInputsChanged) markScheduleFreshlyGenerated();
         statusBadgeEl.textContent = "שבוע נוצר מחדש";
         saveState(true);
         return;
