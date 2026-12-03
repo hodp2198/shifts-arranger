@@ -2750,10 +2750,10 @@
           console.log("[generated constraints]", generatedConstraints);
           textarea.value = [baseText, block].filter(Boolean).join("\n\n");
           card.querySelector(".active-worker").checked = true;
-          const parsed = parseConstraints(textarea.value, worker.name);
+          const parsedConstraints = parseConstraints(textarea.value, worker.name);
           const availability = getWorkerAvailability(worker.name);
           if (window.WorkerAvailability) {
-            window.WorkerAvailability.populateAvailabilityFromParsed(availability, parsed, days);
+            window.WorkerAvailability.populateAvailabilityFromParsed(availability, parsedConstraints, days);
           }
           renderWorkerAvailability(card);
           console.log("[employee final constraints]", {
