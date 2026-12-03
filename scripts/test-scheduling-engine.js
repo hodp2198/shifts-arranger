@@ -39,16 +39,21 @@ function test(category, name, fn, options = {}) {
 
 const KNOWN_ISSUES = {
   "KI-1": "Saturday→Sunday consecutive shifts across a week boundary are not avoided (within-week consecutive shifts are).",
-  "KI-3": "One-time note 'X רק אם חסר ביום ...' is read as 'available only' and then fully blocks X, so the backup never fills a shortage; no warning is shown.",
   "KI-4": "A satisfied forced one-time slot rule emits a false warning that the worker is 'blocked by constraints' when the worker is at their weekly max.",
-  "KD-1": "Calendar discrepancy pending business decision: a Thursday whose Friday is a holiday eve (holiday on Saturday) is closed, while the stated delivery rules imply it is a working day.",
-  "KD-2": "Pending business decision: a one-time 'X יכול רק ביום <date>' note also removes X from every OTHER week of the period (applyOnlyRules blocks all period days), although the one-time note code marks other weeks as 'ignored'."
+  "KD-1": "Calendar discrepancy pending business decision: a Thursday whose Friday is a holiday eve (holiday on Saturday) is closed, while the stated delivery rules imply it is a working day."
 };
+
+// Confirmed business rules (decided by the owner; mandatory tests):
+//   KD-2 (confirmed): a one-time 'X יכול רק ביום Y' note applies to the ENTIRE scheduling period —
+//   X may be scheduled only on Y, in every week (applyOnlyRules blocks all other period days).
 
 // Fixed issues kept as mandatory regression tests (must always pass):
 //   KI-2 (fixed): a one-time 'X יכול רק ביום ...' note crashed schedule generation with
 //   "ReferenceError: Cannot access 'parsed' before initialization" (inner `const parsed` shadowed the
 //   outer one in applyOneTimeNotesToWorkerConstraints). Introduced in commit 661b4b2.
+//   KI-3 (fixed): a one-time 'X רק אם חסר ביום ...' note was read as 'available only' (the word 'רק'),
+//   so no backup rule was created and X was fully blocked (or, if X had submitted, pinned to that day).
+//   'רק אם חסר' must behave exactly like 'אם חסר'.
 
 // ---------------------------------------------------------------------------
 // Synthetic fixtures
@@ -695,9 +700,53 @@ test("ONE-TIME", "'רק אם חסר' backup is used when the day is short-staffe
   engine.submitAllOpenDays("אורן");
   engine.submitAllOpenDays("גלעד", { blocked: [TUESDAY_WEEK0] });
   engine.setAvailability("פז", { hasSubmitted: false, source: "unsubmitted" });
-  const tuesday = scheduleRows((await engine.build()).schedule).find(row => row.iso === TUESDAY_WEEK0);
+  const rows = scheduleRows((await engine.build()).schedule);
+  const tuesday = rows.find(row => row.iso === TUESDAY_WEEK0);
   assert.ok([tuesday.first, tuesday.second].includes("פז"), "backup should fill the shortage");
-}, { knownIssue: "KI-3" });
+  assert.deepStrictEqual(shiftsOf(rows, "פז").map(row => row.iso), [TUESDAY_WEEK0], "backup only on the named day");
+});
+
+test("ONE-TIME", "KI-3 regression: 'רק אם חסר' is never used when there is no shortage (10 seeds)", async () => {
+  for (const seed of SEEDS.slice(0, 10)) {
+    const { rows } = await oneTimeRun(seed, "פז רק אם חסר ביום שלישי 3.11", { pazAvailability: "none" });
+    assert.strictEqual(shiftsOf(rows, "פז").length, 0, `seed ${seed}`);
+  }
+});
+
+test("ONE-TIME", "KI-3 regression: 'רק אם חסר' produces exactly the same schedule as 'אם חסר' (shortage/calm, submitted/not, any/N1/N2 slot)", async () => {
+  const run = async (seed, rule, scenario) => {
+    const engine = createEngine({ seed });
+    const names = scenario.shortage ? ["אורן", "גלעד", "פז"] : [...NAMES.slice(0, 5), "פז"];
+    engine.configure({ startDate: PERIOD_START, weekCount: 2, workers: names.map(name => ({ name, min: 0, max: name === "פז" ? 3 : 6 })), oneTimeRules: rule });
+    names.forEach(name => {
+      if (name === "פז") {
+        return scenario.pazSubmitted ? engine.submitAllOpenDays(name) : engine.setAvailability(name, { hasSubmitted: false, source: "unsubmitted" });
+      }
+      return engine.submitAllOpenDays(name, scenario.shortage && name === "גלעד" ? { blocked: [TUESDAY_WEEK0] } : {});
+    });
+    const result = await engine.build();
+    return { rows: scheduleRows(result.schedule), warnings: result.warnings };
+  };
+  const mismatches = [];
+  for (const slot of ["", "נייט 1 ", "נייט 2 "]) {
+    for (const shortage of [true, false]) {
+      for (const pazSubmitted of [true, false]) {
+        for (const seed of [1, 2, 3]) {
+          const scenario = { shortage, pazSubmitted };
+          const plain = await run(seed, `פז אם חסר ${slot}ביום שלישי 3.11`, scenario);
+          const onlyIf = await run(seed, `פז רק אם חסר ${slot}ביום שלישי 3.11`, scenario);
+          try {
+            assert.deepStrictEqual(onlyIf.rows, plain.rows);
+            assert.deepStrictEqual(onlyIf.warnings, plain.warnings);
+          } catch {
+            mismatches.push(`slot='${slot.trim()}' shortage=${shortage} submitted=${pazSubmitted} seed=${seed}`);
+          }
+        }
+      }
+    }
+  }
+  assert.deepStrictEqual(mismatches, []);
+});
 
 test("ONE-TIME", "'יכול רק ביום' limits the worker to that single day of the week (KI-2 regression: no crash)", async () => {
   const { rows, result } = await oneTimeRun(4, "פז יכול רק ביום שלישי 3.11");
@@ -746,15 +795,13 @@ test("ONE-TIME", "KI-2 regression: date-only form and a second-week date are app
   assert.ok(fullyStaffed(secondWeek.rows));
 });
 
-test("ONE-TIME", "KI-2 regression: the text-import path keeps the other week's availability and applies the note to its week", async () => {
+test("ONE-TIME", "KI-2 regression: the text-import path applies the note to the target week's availability", async () => {
   const { engine, rows, result } = await onlyNoteRun(1, "פז יכול רק ביום שלישי 3.11", { baseText: TWO_WEEK_TEXT() });
   assert.ok(result.schedule);
   const availability = engine.sandbox.getWorkerAvailability("פז");
   // Copy into this realm's arrays (sandbox arrays fail deepStrictEqual's prototype check).
   const week0Open = [...engine.openDays().filter(day => day.week === 0).map(day => day.iso)];
-  const week1Open = [...engine.openDays().filter(day => day.week === 1).map(day => day.iso)];
   assert.deepStrictEqual(week0Open.filter(iso => availability.submitted.has(iso)), [TUESDAY_WEEK0]);
-  assert.deepStrictEqual(week1Open.filter(iso => availability.submitted.has(iso)), week1Open);
   assert.ok(shiftsOf(rows, "פז").filter(row => row.week === 0).every(row => row.iso === TUESDAY_WEEK0));
 });
 
@@ -780,18 +827,22 @@ test("ONE-TIME", "KI-2 regression: an 'only' note on a day the worker blocked do
   assert.ok(result.warnings.some(warning => warning.includes("פז") && warning.includes("ההערה החד פעמית לא דורסת")));
 });
 
-test("ONE-TIME", "An 'only' note for one week leaves the worker schedulable in the other week (10 seeds)", async () => {
-  const withoutShifts = [];
-  for (const seed of SEEDS.slice(0, 10)) {
-    const engine = createEngine({ seed });
-    const names = [...NAMES.slice(0, 5), "פז"];
-    engine.configure({ startDate: PERIOD_START, weekCount: 2, workers: names.map(name => ({ name, min: 1, max: 3 })), oneTimeRules: "פז יכול רק ביום שלישי 3.11" });
-    names.forEach(name => engine.setConstraintsText(name, TWO_WEEK_TEXT()));
-    const rows = scheduleRows((await engine.build()).schedule);
-    if (!shiftsOf(rows, "פז").some(row => row.week === 1)) withoutShifts.push(seed);
+test("ONE-TIME", "KD-2 (confirmed rule): an 'only' note applies to the entire period — no shifts on any other day, in any week (10 seeds × 2 input paths)", async () => {
+  const violations = [];
+  for (const path of ["text", "saved"]) {
+    for (const seed of SEEDS.slice(0, 10)) {
+      const engine = createEngine({ seed });
+      const names = [...NAMES.slice(0, 5), "פז"];
+      engine.configure({ startDate: PERIOD_START, weekCount: 2, workers: names.map(name => ({ name, min: 1, max: 3 })), oneTimeRules: "פז יכול רק ביום שלישי 3.11" });
+      names.forEach(name => (path === "text" ? engine.setConstraintsText(name, TWO_WEEK_TEXT()) : engine.submitAllOpenDays(name)));
+      const result = await engine.build();
+      const rows = scheduleRows(result.schedule);
+      shiftsOf(rows, "פז").filter(row => row.iso !== TUESDAY_WEEK0).forEach(row => violations.push(`${path} seed ${seed}: ${row.iso}`));
+      if (!fullyStaffed(rows)) violations.push(`${path} seed ${seed}: other workers did not fill every open day`);
+    }
   }
-  assert.deepStrictEqual(withoutShifts, [], "seeds where the worker got no shift in week 2");
-}, { knownIssue: "KD-2" });
+  assert.deepStrictEqual(violations, []);
+});
 
 test("ONE-TIME", "An unrecognized one-time note produces a visible warning instead of being silently ignored", async () => {
   const { result } = await oneTimeRun(1, "פז חייב נייט 1");

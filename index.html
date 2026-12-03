@@ -2605,7 +2605,8 @@
       if (!clean) return null;
 
       const workersInRule = workers.filter(item => clean.includes(item.name));
-      const onlyAvailable = /(?:יכול|יכולה|זמין|זמינה|פנוי|פנויה)\s+רק/.test(clean) || /(^|\s)רק(?=\s|$)/.test(clean);
+      const onlyText = clean.replace(/רק\s+(?=אם\s+חסר)/g, "");
+      const onlyAvailable = /(?:יכול|יכולה|זמין|זמינה|פנוי|פנויה)\s+רק/.test(onlyText) || /(^|\s)רק(?=\s|$)/.test(onlyText);
       const cannot = /לא\s*(?:יכול|יכולה|יוכלה|פנוי|פנויה|זמין|זמינה|יכולים|יכולות)/.test(clean);
 
       if (!onlyAvailable && !cannot) return null;
@@ -2800,7 +2801,7 @@
         }
 
         const slot = /נייט\s*1/.test(clean) ? 1 : (/נייט\s*2/.test(clean) ? 2 : null);
-        const only = /רק/.test(clean);
+        const only = /רק/.test(clean.replace(/רק\s+(?=אם\s+חסר)/g, ""));
         const backup = /אם\s+חסר|רק\s+אם\s+חסר|חסר\s+עובד/.test(clean);
 
         if (slot) {
