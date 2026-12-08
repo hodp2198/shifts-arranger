@@ -3098,12 +3098,18 @@
       return changes;
     }
 
-    // A slot can stay empty although a short chain of moves fills it, e.g. the night-2 worker takes night 1,
-    // a night-2-only worker takes night 2, and that worker's other shift goes to someone with free capacity.
+    // Single-step passes can leave problems that a short chain of valid moves solves, e.g. the night-2 worker
+    // takes night 1, a night-2-only worker takes night 2, and that worker's other shift goes to someone with
+    // free capacity. Within each week, in this order:
+    //   1. an empty slot is filled;
+    //   2. a shift held above a weekly maximum is handed over (the slot is refilled, never left empty);
+    //   3. a worker below the weekly minimum gains a shift from someone who stays at or above theirs.
+    // A chain is applied only if no slot is emptied, nobody goes (further) over the maximum or (further) below
+    // the minimum, and something improves. Otherwise nothing changes and the existing fallback stands.
     // Runs last and uses no randomness, so a schedule with nothing to repair is left exactly as it was.
-    // A repair adds one shift to one worker: nobody loses a shift and nobody goes (further) over the maximum.
-    // Preferred days and one-time rules are not moved; an "avoid" day is used only when nothing else fills the slot.
-    function repairEmptySlots(schedule, workers, rules = []) {
+    // Preferred days and one-time rules of other workers are not moved; an "avoid" day is used only when
+    // nothing else works.
+    function repairAssignmentChains(schedule, workers, rules = []) {
       const keyOf = slot => (slot === 1 ? "first" : "second");
       const hasRule = (worker, entry, matches) => rules.some(rule => (
         rule.worker.name === worker.name && rule.iso === entry.day.iso && matches(rule)
@@ -3126,26 +3132,39 @@
         return () => previous.reverse().forEach(({ entry, slot, worker }) => { entry[keyOf(slot)] = worker; });
       };
 
-      const weekCounts = week => {
+      const weekState = week => {
         rebuildWorkerStats(schedule, workers);
-        return workers.map(worker => worker.weekCounts[week] || 0);
+        const filled = (schedule[week] || []).filter(entry => !entry.closed)
+          .reduce((total, entry) => total + (entry.first ? 1 : 0) + (entry.second ? 1 : 0), 0);
+        const counts = workers.map(worker => worker.weekCounts[week] || 0);
+        const excess = counts.reduce((total, count, index) => total + Math.max(0, count - workers[index].max), 0);
+        const deficit = counts.reduce((total, count, index) => total + Math.max(0, getWorkerMin(workers[index]) - count), 0);
+        return { filled, counts, excess, deficit };
       };
 
+      // Accepts a chain only if it improves the week and makes nothing worse for anyone.
       const isSafe = (chain, week) => {
-        const before = weekCounts(week);
+        const before = weekState(week);
         const undo = apply(chain);
-        const safe = weekCounts(week).every((count, index) => (
-          count >= before[index] && count <= Math.max(before[index], workers[index].max)
-        )) && chain.every(({ entry }) => !entry.first || entry.first.name !== entry.second?.name);
+        const after = weekState(week);
+        const noDuplicate = chain.every(({ entry }) => !entry.first || entry.first.name !== entry.second?.name);
         undo();
-        return safe;
+        const nobodyWorse = after.counts.every((count, index) => (
+          count <= Math.max(before.counts[index], workers[index].max)
+          && count >= Math.min(before.counts[index], getWorkerMin(workers[index]))
+        ));
+        const improves = after.filled > before.filled || after.excess < before.excess || after.deficit < before.deficit;
+        return noDuplicate && nobodyWorse && after.filled >= before.filled && improves;
       };
+
+      const isLocked = (worker, entry, slot) => worker.preferred?.has(entry.day.iso)
+        || hasRule(worker, entry, rule => !rule.slot || rule.slot === slot);
 
       // Breadth-first: returns the shortest safe chains that fill the target slot.
-      const findChains = (weekEntries, target, targetSlot, allowAvoid) => {
+      const findChains = (weekEntries, target, targetSlot, allowAvoid, initialMoves = []) => {
         const week = target.day.week;
         const seen = new Set([`${target.day.iso}|${targetSlot}`]);
-        let frontier = [{ entry: target, slot: targetSlot, moves: [] }];
+        let frontier = [{ entry: target, slot: targetSlot, moves: initialMoves }];
 
         while (frontier.length) {
           const next = [];
@@ -3193,26 +3212,107 @@
         return [];
       };
 
+      // Breadth-first: the gainer takes a slot; a holder who would drop below their minimum takes another slot
+      // in turn, until the last holder can spare it. Returns the shortest safe chains.
+      const findGainChains = (weekEntries, gainer, allowAvoid) => {
+        const week = weekEntries[0]?.day.week;
+        const seen = new Set();
+        let frontier = [{ worker: gainer, moves: [] }];
+
+        while (frontier.length) {
+          const next = [];
+          const chains = [];
+          for (const { worker, moves } of frontier) {
+            const undo = apply(moves);
+            rebuildWorkerStats(schedule, workers);
+            for (const entry of weekEntries) {
+              if (manualDays.has(entry)) continue;
+              if (!allowAvoid && worker.avoid?.has(entry.day.iso)) continue;
+              for (const slot of [1, 2]) {
+                const id = `${entry.day.iso}|${slot}`;
+                const holder = entry[keyOf(slot)];
+                if (seen.has(id) || !canWorkSlot(worker, entry.day, slot, entry)) continue;
+                if (holder && (holder.name === worker.name || isLocked(holder, entry, slot))) continue;
+                seen.add(id);
+                const chain = [...moves, { entry, slot, worker }];
+                if (!holder || (holder.weekCounts[week] || 0) - 1 >= getWorkerMin(holder)) chains.push(chain);
+                else next.push({ worker: holder, moves: chain });
+              }
+            }
+            undo();
+          }
+
+          const safe = chains.filter(chain => isSafe(chain, week));
+          if (safe.length) return safe;
+          frontier = next;
+        }
+
+        return [];
+      };
+
+      // Among equally short chains, the existing quality score decides (minimums, targets,
+      // consecutive days, night 1/2 balance, preferred days). Returns whether a chain was applied.
+      const applyBest = search => {
+        let chains = search(false);
+        if (!chains.length) chains = search(true);
+        let best = null;
+        for (const chain of chains) {
+          const undo = apply(chain);
+          const score = scheduleQualityScore(schedule, workers);
+          undo();
+          if (!best || score < best.score) best = { chain, score };
+        }
+        if (best) apply(best.chain);
+        return Boolean(best);
+      };
+
       for (const weekEntries of Object.values(schedule)) {
         const openEntries = weekEntries.filter(entry => !entry.closed);
+        if (!openEntries.length) continue;
+        const week = openEntries[0].day.week;
+
+        // 1. Empty slots.
         for (const entry of openEntries) {
           if (manualDays.has(entry)) continue;
           for (const slot of [1, 2]) {
             if (entry[keyOf(slot)]) continue;
-            let chains = findChains(openEntries, entry, slot, false);
-            if (!chains.length) chains = findChains(openEntries, entry, slot, true);
-
-            // Among equally short chains, the existing quality score decides (minimums, targets,
-            // consecutive days, night 1/2 balance, preferred days).
-            let best = null;
-            for (const chain of chains) {
-              const undo = apply(chain);
-              const score = scheduleQualityScore(schedule, workers);
-              undo();
-              if (!best || score < best.score) best = { chain, score };
-            }
-            if (best) apply(best.chain);
+            applyBest(allowAvoid => findChains(openEntries, entry, slot, allowAvoid));
           }
+        }
+
+        // 2. Shifts above a weekly maximum: free the slot, then refill it through a chain. As in
+        // enforceMaximumCaps, the maximum outranks a preferred day: non-preferred shifts are tried first,
+        // mandatory one-time shifts never.
+        const isPreferred = ({ entry, slot }) => Number(Boolean(entry[keyOf(slot)].preferred?.has(entry.day.iso)));
+        const reduceExcess = () => {
+          rebuildWorkerStats(schedule, workers);
+          return openEntries
+            .filter(entry => !manualDays.has(entry))
+            .flatMap(entry => [{ entry, slot: 1 }, { entry, slot: 2 }])
+            .filter(({ entry, slot }) => {
+              const worker = entry[keyOf(slot)];
+              return worker && (worker.weekCounts[week] || 0) > worker.max
+                && !hasRule(worker, entry, rule => !rule.slot || rule.slot === slot);
+            })
+            .sort((a, b) => isPreferred(a) - isPreferred(b))
+            .some(({ entry, slot }) => applyBest(allowAvoid => (
+              findChains(openEntries, entry, slot, allowAvoid, [{ entry, slot, worker: null }])
+            )));
+        };
+
+        // 3. Workers below a weekly minimum.
+        const reduceDeficit = () => {
+          rebuildWorkerStats(schedule, workers);
+          return workers
+            .filter(worker => (worker.weekCounts[week] || 0) < getWorkerMin(worker))
+            .some(worker => applyBest(allowAvoid => findGainChains(openEntries, worker, allowAvoid)));
+        };
+
+        // A deficit chain can free capacity that a maximum chain needs, so both repeat until neither applies.
+        // Each applied chain lowers the week's excess or deficit and raises neither, so this ends; the guard
+        // only bounds the run time.
+        for (let guard = 0; guard < openEntries.length * 4; guard++) {
+          if (!reduceExcess() && !reduceDeficit()) break;
         }
       }
 
@@ -3679,8 +3779,19 @@
       auditSchedule("after final fillMissingSlots");
       enforceMaximumCaps(schedule, workers, oneTimeRules, warnings);
       auditSchedule("after closing enforceMaximumCaps");
-      repairEmptySlots(schedule, workers, oneTimeRules);
-      auditSchedule("after repairEmptySlots");
+      repairAssignmentChains(schedule, workers, oneTimeRules);
+      auditSchedule("after repairAssignmentChains");
+      // A "no one else was available" maximum warning is stale once a chain brought the worker within the maximum.
+      for (let week = 0; week < weekConfigs.length; week++) {
+        for (const worker of workers) {
+          if ((worker.weekCounts[week] || 0) > worker.max) continue;
+          const prefixes = days.filter(day => day.week === week)
+            .map(day => `${day.dayName} ${displayDate(day.date)}: ${worker.name} שובץ/ה מעל המקסימום`);
+          for (let index = warnings.length - 1; index >= 0; index--) {
+            if (prefixes.some(prefix => warnings[index].startsWith(prefix))) warnings.splice(index, 1);
+          }
+        }
+      }
 
       for (let week = 0; week < weekCount; week++) {
         for (const entry of schedule[week] || []) {
